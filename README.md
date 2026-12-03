@@ -5,6 +5,7 @@ Raspberry Pi から LAN 内の家電を標準プロトコルで操作し、Claud
 ```mermaid
 flowchart LR
     C[Claude.ai] -->|dev-session-mcp| V[VPS<br/>homectl]
+    I[iPhone<br/>ホームアプリ・Siri] -->|HomeKit<br/>LAN| P
     V -->|SSH / Tailscale<br/>homectl 専用の鍵| P[Raspberry Pi<br/>homectl-ssh → homectl]
     P -->|ECHONET Lite<br/>UDP 3610| A[エアコン]
     P -->|Bluetooth LE| H[Hue 電球]
@@ -17,6 +18,7 @@ flowchart LR
 |---|---|
 | Pi `homectl` | ECHONET Lite で家電の状態を読み、設定する。Python の標準ライブラリだけで動く |
 | Pi `homectl-hue` | Hue 電球を BLE で操作する。[HueBLE](https://pypi.org/project/HueBLE) を入れた venv の python で `homectl hue …` から呼ばれる |
+| Pi `homectl-homekit` | HomeKit ブリッジとして常駐し、Apple の「ホーム」から家電を操作できるようにする ([HAP-python](https://github.com/ikalchev/HAP-python))。下の「Apple のホーム」 |
 | Pi `homectl-ssh` | `authorized_keys` の `command=` から呼ぶ。`homectl ac …` / `hue …` / `light …` / `discover` だけを通す。シェルは通さない |
 | VPS `homectl` | Pi に SSH して引数を渡すだけ |
 | スキル `homectl` | Claude にエアコンと照明の確認・操作のしかたを教える |
@@ -88,6 +90,40 @@ homectl light off
 ```
 
 DP (データポイント) は Tuya の照明 (カテゴリ `dj`) の標準 (20 電源 / 21 モード / 22 明るさ 10–1000 / 23 色温度 0–1000) を使う。機種で違うときは `"dps": {"power": "1", "mode": "2", "brightness": "3", "color_temp": "4"}` と `"range": {"brightness": [25, 255], "color_temp": [0, 255]}` で上書きする。`homectl light status` の `raw` に機器の生の DP が出るので、それを見て決める。
+
+## Apple のホーム (HomeKit)
+
+`homectl-homekit` を Pi で常駐させると、HomeKit ブリッジ「homectl」としてホームアプリに出る。iPhone と Pi が同じ LAN にいれば操作でき、ホームハブ (HomePod / Apple TV) があれば外出先やオートメーションからも使える。
+
+| 家電 | ホームでの見え方 |
+|---|---|
+| エアコン | サーモスタット。オフ / 暖房 / 冷房 / 自動、設定温度 16–30 ℃、室温。除湿は「冷房」、送風は「自動」として見える |
+| Tuya の照明 | 電球。オン・オフ、明るさ、色温度 (電球色 約 2700K – 昼光色 約 6500K) |
+| Hue 電球 | 電球。オン・オフ、明るさ (設定の `hue.lights` ごと) |
+
+- 設定にある家電だけを出す (エアコンは LAN で見つかったときだけ)。
+- ホームからの操作はすぐ受け付けて、裏で順に送る。スライダーで続けて動かしたときは最後の値だけ送る。Hue は 1 回数秒かかる。
+- ホーム以外 (CLI・VPS・メーカーのアプリ) での変更は、定期的に読んで映す。既定はエアコンと照明 60 秒、Hue 600 秒 (Bluetooth をつなぐあいだスマホの Hue アプリが使えなくなるので長め)。
+- 毎回 Python を起動しないので、`homectl` コマンドより速い。ECHONET Lite のポートや Hue の接続は CLI と取り合わないようにしてある。
+
+入れかた (Raspberry Pi OS / Debian。重い依存は apt から入れるので Pi Zero でもコンパイルは要らない):
+
+```sh
+sudo apt install python3-cryptography python3-orjson python3-zeroconf python3-h11 python3-bleak
+python3 -m venv --system-site-packages ~/.local/share/homectl/homekit-venv
+~/.local/share/homectl/homekit-venv/bin/pip install HAP-python HueBLE
+sudo install -m755 pi/homectl pi/homectl-homekit /usr/local/bin/
+sudo install -m644 pi/homectl-homekit@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now homectl-homekit@$USER
+journalctl -u homectl-homekit@$USER | grep コード     # ペアリングのコード (xxx-xx-xxx)
+```
+
+ホームアプリの「+」→「アクセサリを追加」→「その他のオプション」で「homectl」を選び、上のコードを入れる。
+
+- ペアリングの情報は `~/.local/share/homectl/homekit.state` (権限 600)。ホームから消して付け直すときは、このファイルを消してサービスを再起動する (コードも変わる)。
+- 任意の設定 (`~/.config/homectl/homectl.json`): `"homekit": {"name": "homectl", "port": 51826, "poll": {"aircon": 60, "light": 60, "hue": 600}}`
+- Pi の UDP 5353 (mDNS) と TCP 51826 が LAN から届くこと。
 
 ## 対応機器
 

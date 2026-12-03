@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""homectl-homekit: homectl の家電を Apple の「ホーム」(HomeKit) に出すブリッジ。
+
+HAP-python で HomeKit ブリッジとして常駐し、iPhone のホームアプリや Siri から操作できるようにする。
+家電の操作は homectl / homectl-hue の関数をそのまま呼ぶ (毎回 Python を起動しないので速い)。
+
+  homectl-homekit            # 常駐する (systemd の homectl-homekit.service から)
+
+ペアリングの情報は ~/.local/share/homectl/homekit.state。消して再起動すると、新しいコードで付け直せる。
+
+設定 (~/.config/homectl/homectl.json) のうち、使う家電があるものだけを出す:
+  エアコン  "aircon" があるか、LAN で見つかれば     → サーモスタット
+  照明      "light" (Tuya) があれば                 → 電球 (明るさ・色温度)
+  Hue       "hue": {"lights": {...}} の電球ごとに   → 電球 (明るさ)
+任意で "homekit": {"name": "homectl", "port": 51826, "poll": {"aircon": 60, "light": 60, "hue": 600}}
+"""
+import argparse
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import logging
+import os
+import queue
+import signal
+import sys
+import threading
+import time
+
+from pyhap.accessory import Accessory, Bridge
+from pyhap.accessory_driver import AccessoryDriver
+from pyhap.const import CATEGORY_LIGHTBULB, CATEGORY_THERMOSTAT
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+STATE = os.path.expanduser(os.environ.get("HOMECTL_HOMEKIT_STATE", "~/.local/share/homectl/homekit.state"))
+log = logging.getLogger("homectl-homekit")
+
+
+def load(name):
+    """拡張子のないスクリプト (homectl, homectl-hue) をモジュールとして読む。"""
+    path = os.path.join(BIN, name)
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+hc = load("homectl")
+
+
+def call(fn, *args, tries=2, **kw):
+    """homectl の関数は失敗すると sys.exit するので、例外にして 1 回だけ再試行する。"""
+    for i in range(tries):
+        try:
+            return fn(*args, **kw)
+        except (SystemExit, Exception) as e:  # noqa: B014
+            msg = e.code if isinstance(e, SystemExit) else repr(e)
+            if i + 1 == tries:
+                raise RuntimeError(msg) from None
+            log.info("再試行: %s", msg)
+            time.sleep(2)
+
+
+class Device(Accessory):
+    """1 台ぶんの土台。ホームからの変更は待ち行列に積んで、専用スレッドで順に送る。
+
+    ホームアプリは数秒で応答を求めるので、setter では待たない。スライダーで続けて来た値は
+    まとめて最後の値だけ送る。合間に定期的に状態を読んで、ホーム以外 (VPS、アプリ) の変更も映す。
+    """
+
+    poll_interval = 60
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.q = queue.Queue()
+
+    def run(self):
+        # ブリッジが動き出したら呼ばれる (別スレッドで)
+        threading.Thread(target=self._worker, name=self.display_name, daemon=True).start()
+
+    def on_set(self, values):
+        # values: {"On": True, "Brightness": 40, ...}
+        self.q.put(values)
+
+    def _worker(self):
+        self._safe(self.refresh)
+        next_poll = time.time() + self.poll_interval
+        while True:
+            try:
+                want = self.q.get(timeout=max(0.1, next_poll - time.time()))
+            except queue.Empty:
+                self._safe(self.refresh)
+                next_poll = time.time() + self.poll_interval
+                continue
+            time.sleep(0.4)  # 続けて来た値をまとめる
+            while not self.q.empty():
+                want.update(self.q.get_nowait())
+            if self._safe(self.apply, want) is False:
+                self._safe(self.refresh)  # 失敗したら本当の状態に戻す
+            next_poll = time.time() + self.poll_interval
+
+    def _safe(self, fn, *args):
+        try:
+            fn(*args)
+            return True
+        except Exception as e:
+            log.warning("%s: %s", self.display_name, e)
+            return False
+
+    @staticmethod
+    def put(char, value):
+        if value is not None and char.value != value:
+            char.set_value(value)
+
+
+# --- エアコン (ECHONET Lite) → サーモスタット ---------------------------------
+# ホームの状態: 0 オフ / 1 暖房 / 2 冷房 / 3 自動。除湿は冷房、送風は自動として見せる。
+TO_HK = {"heat": 1, "cool": 2, "dry": 2, "auto": 3, "fan": 3}
+FROM_HK = {1: "heat", 2: "cool", 3: "auto"}
+
+
+class Aircon(Device):
+    category = CATEGORY_THERMOSTAT
+
+    def __init__(self, *a, poll=60, **kw):
+        self.poll_interval = poll
+        super().__init__(*a, **kw)
+        s = self.add_preload_service("Thermostat")
+        self.cur_state = s.configure_char("CurrentHeatingCoolingState")
+        self.target_state = s.configure_char("TargetHeatingCoolingState")
+        self.cur_temp = s.configure_char("CurrentTemperature")
+        self.target_temp = s.configure_char("TargetTemperature", properties={
+            "minValue": 16, "maxValue": 30, "minStep": 1})
+        s.configure_char("TemperatureDisplayUnits", value=0)
+        s.setter_callback = self.on_set
+        self.last = None
+
+    def _with_el(self, fn):
+        el = hc.EL()  # 3610 番を持ちっぱなしにしない (CLI の homectl ac とぶつからないように)
+        try:
+            ip = hc.aircon_ip(el)
+            return fn(el, ip)
+        finally:
+            el.close()
+
+    def refresh(self):
+        self.show(call(self._with_el, hc.ac_status))
+
+    def apply(self, want):
+        kw = {}
+        if "TargetHeatingCoolingState" in want:
+            st = want["TargetHeatingCoolingState"]
+            kw["power"] = st != 0
+            if st:
+                kw["mode"] = FROM_HK[st]
+        if "TargetTemperature" in want:
+            kw["temp"] = max(16, min(30, round(want["TargetTemperature"])))
+
+        def run(el, ip):
+            hc.ac_set(el, ip, **kw)
+            time.sleep(1)
+            return hc.ac_status(el, ip)
+
+        log.info("エアコン: %s", kw)
+        self.show(call(self._with_el, run))
+
+    def show(self, s):
+        self.last = s
+        on = s["power"] == "on"
+        hk = TO_HK.get(s["mode"], 3) if on else 0
+        self.put(self.target_state, hk)
+        cur = hk
+        if hk == 3:  # 自動: 室温と設定温度から、いま暖めているか冷やしているかを推す
+            room, target = s.get("room_temp"), s.get("target_temp")
+            cur = 1 if room is not None and target is not None and room < target else 2
+        self.put(self.cur_state, cur)
+        if s.get("room_temp") is not None:
+            self.put(self.cur_temp, float(s["room_temp"]))
+        if s.get("target_temp") is not None:
+            self.put(self.target_temp, float(s["target_temp"]))
+
+
+# --- 照明 (Tuya) → 電球 ---------------------------------------------------------
+# homectl の色温度 0 (電球色) - 100 (昼光色) を、ホームの mired 370 (約 2700K) - 153 (約 6500K) に対応させる。
+CT_WARM, CT_COOL = 370, 153
+
+
+def pct_to_mired(p):
+    return round(CT_WARM - (CT_WARM - CT_COOL) * p / 100)
+
+
+def mired_to_pct(m):
+    m = max(CT_COOL, min(CT_WARM, m))
+    return round((CT_WARM - m) * 100 / (CT_WARM - CT_COOL))
+
+
+class TuyaLight(Device):
+    category = CATEGORY_LIGHTBULB
+
+    def __init__(self, *a, poll=60, **kw):
+        self.poll_interval = poll
+        super().__init__(*a, **kw)
+        s = self.add_preload_service("Lightbulb", chars=["On", "Brightness", "ColorTemperature"])
+        self.on = s.configure_char("On")
+        self.bri = s.configure_char("Brightness")
+        self.ct = s.configure_char("ColorTemperature", properties={"minValue": CT_COOL, "maxValue": CT_WARM})
+        s.setter_callback = self.on_set
+
+    def refresh(self):
+        self.show(call(lambda: hc.light_apply(hc.light_conf())))
+
+    def apply(self, want):
+        power = want.get("On")
+        bri = want.get("Brightness")
+        if bri == 0:  # ホームはスライダーを 0 にすると明るさ 0 を送る。消すのと同じに扱う
+            power, bri = False, None
+        ct = want.get("ColorTemperature")
+        ct = None if ct is None else mired_to_pct(ct)
+        log.info("照明: power=%s brightness=%s color_temp=%s", power, bri, ct)
+        self.show(call(lambda: hc.light_apply(hc.light_conf(), power, bri, ct)))
+
+    def show(self, s):
+        self.put(self.on, s["power"] == "on")
+        if s.get("brightness") is not None:
+            self.put(self.bri, max(1, min(100, s["brightness"])))
+        if s.get("color_temp") is not None:
+            self.put(self.ct, pct_to_mired(s["color_temp"]))
+
+
+# --- Hue (Bluetooth) → 電球 -----------------------------------------------------
+class HueLight(Device):
+    category = CATEGORY_LIGHTBULB
+    hue = None
+
+    def __init__(self, *a, name, address, poll=600, **kw):
+        self.poll_interval = poll
+        self.light_name, self.address = name, address
+        super().__init__(*a, **kw)
+        s = self.add_preload_service("Lightbulb", chars=["On", "Brightness"])
+        self.on = s.configure_char("On")
+        self.bri = s.configure_char("Brightness")
+        s.setter_callback = self.on_set
+
+    def _control(self, action, brightness=None):
+        import asyncio
+        if HueLight.hue is None:
+            HueLight.hue = load("homectl-hue")
+        h = HueLight.hue
+        os.makedirs(os.path.dirname(h.LOCK), exist_ok=True)
+        with open(h.LOCK, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # CLI の homectl hue と同じ鍵で 1 本ずつ
+            return asyncio.run(h.control(self.light_name, self.address, action, brightness, None))
+
+    def refresh(self):
+        self.show(call(self._control, "status"))
+
+    def apply(self, want):
+        on, bri = want.get("On"), want.get("Brightness")
+        if bri == 0:
+            on, bri = False, None
+        action = "on" if on else "off" if on is False else "set"
+        if action == "off":
+            bri = None
+        log.info("Hue %s: %s brightness=%s", self.light_name, action, bri)
+        self.show(call(self._control, action, bri))
+
+    def show(self, s):
+        if s.get("power") is not None:
+            self.put(self.on, s["power"] == "on")
+        if s.get("brightness") is not None:
+            self.put(self.bri, s["brightness"])
+
+
+def build(driver, conf):
+    hk = conf.get("homekit", {})
+    poll = {"aircon": 60, "light": 60, "hue": 600, **hk.get("poll", {})}
+    bridge = Bridge(driver, hk.get("name", "homectl"))
+    bridge.set_info_service(manufacturer="homectl", model="Bridge")
+
+    try:
+        call(lambda: Aircon._with_el(None, lambda el, ip: ip), tries=1)  # LAN にいるか確かめるだけ
+        bridge.add_accessory(Aircon(driver, "エアコン", poll=poll["aircon"]))
+    except RuntimeError as e:
+        log.warning("エアコンは出さない: %s", e)
+    if conf.get("light", {}).get("id"):
+        bridge.add_accessory(TuyaLight(driver, conf["light"].get("name") or "照明", poll=poll["light"]))
+    for name, address in conf.get("hue", {}).get("lights", {}).items():
+        bridge.add_accessory(HueLight(driver, name, name=name, address=address, poll=poll["hue"]))
+    return bridge
+
+
+def main():
+    argparse.ArgumentParser(prog="homectl-homekit", description="homectl の家電を HomeKit に出す").parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    os.makedirs(os.path.dirname(STATE), mode=0o700, exist_ok=True)
+    os.umask(0o077)  # 状態ファイルにペアリングの鍵が入る
+
+    conf = hc.load_conf()
+    driver = AccessoryDriver(port=conf.get("homekit", {}).get("port", 51826), persist_file=STATE)
+    bridge = build(driver, conf)
+    if not bridge.accessories:
+        sys.exit("homectl-homekit: 出せる家電がない")
+    driver.add_accessory(bridge)
+    signal.signal(signal.SIGTERM, driver.signal_handler)
+    if not driver.state.paired:
+        log.warning("未ペアリング。ホームアプリで「アクセサリを追加」→ コード %s",
+                    driver.state.pincode.decode())
+    driver.start()
+
+
+if __name__ == "__main__":
+    main()

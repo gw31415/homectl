@@ -53,6 +53,9 @@ class EL:
         self.s = s
         self.tid = int(time.time()) & 0xFFFF
 
+    def close(self):
+        self.s.close()
+
     def send(self, ip, deoj, esv, props):
         """props: [(epc, bytes)]。TID を返す。"""
         self.tid = (self.tid + 1) & 0xFFFF
@@ -487,17 +490,16 @@ def light_status_dict(c, dps):
             "color_temp": pct("color_temp"), "raw": dps}
 
 
-def light_cmd(a):
-    c = light_conf()
+def light_apply(c, power=None, brightness=None, color_temp=None):
+    """照明を設定して状態の dict を返す。値が None のものは変えない。HomeKit ブリッジからも呼ぶ。"""
     m = {**LIGHT_DPS, **c.get("dps", {})}
     rng = {**LIGHT_RANGE, **c.get("range", {})}
     dev = TuyaDevice(c["ip"], c["id"], c["key"], c.get("version", "3.3"))
     try:
         dps = {}
-        if a.action in ("on", "off"):
-            dps[m["power"]] = a.action == "on"
-        for name in ("brightness", "color_temp"):
-            v = getattr(a, name)
+        if power is not None:
+            dps[m["power"]] = power
+        for name, v in (("brightness", brightness), ("color_temp", color_temp)):
             if v is not None:
                 lo, hi = rng[name]
                 dps[m["mode"]] = "white"
@@ -505,9 +507,15 @@ def light_cmd(a):
         if dps:
             dev.set(dps)
             time.sleep(0.5)
-        print(json.dumps(light_status_dict(c, dev.status()), ensure_ascii=False))
+        return light_status_dict(c, dev.status())
     finally:
         dev.close()
+
+
+def light_cmd(a):
+    power = {"on": True, "off": False}.get(a.action)
+    s = light_apply(light_conf(), power, a.brightness, a.color_temp)
+    print(json.dumps(s, ensure_ascii=False))
 
 
 def light_discover(seconds=15):
