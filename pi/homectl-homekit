@@ -81,7 +81,9 @@ class Device(Accessory):
         threading.Thread(target=self._worker, name=self.display_name, daemon=True).start()
 
     def on_set(self, values):
-        # values: {"On": True, "Brightness": 40, ...}
+        # values: {"On": 1, "Brightness": 40, ...}。iPhone は On を 1/0 で送ってくるので bool に直す
+        if "On" in values:
+            values = {**values, "On": bool(values["On"])}
         self.q.put(values)
 
     def _worker(self):
