@@ -1,6 +1,6 @@
 # homectl
 
-Raspberry Pi から LAN 内の家電を標準プロトコルで操作し、Claude から呼べるようにする。いまはエアコン (ECHONET Lite) と Philips Hue の Bluetooth 電球 (ブリッジなし、BLE で直接) に対応。赤外線もクラウド API も使わない。
+Raspberry Pi から LAN 内の家電を標準プロトコルで操作し、Claude から呼べるようにする。いまはエアコン (ECHONET Lite) と Philips Hue の Bluetooth 電球 (ブリッジなし、BLE で直接) に対応。ニトリ「ネクト」など Smart Life (Tuya) の Wi-Fi 照明はドラフト。赤外線もクラウド API も使わない。
 
 ```mermaid
 flowchart LR
@@ -8,6 +8,7 @@ flowchart LR
     V -->|SSH / Tailscale<br/>homectl 専用の鍵| P[Raspberry Pi<br/>homectl-ssh → homectl]
     P -->|ECHONET Lite<br/>UDP 3610| A[エアコン]
     P -->|Bluetooth LE| H[Hue 電球]
+    P -.->|Tuya ローカル<br/>TCP 6668| L["照明 (ドラフト)"]
 ```
 
 ## しくみ
@@ -16,7 +17,7 @@ flowchart LR
 |---|---|
 | Pi `homectl` | ECHONET Lite で家電の状態を読み、設定する。Python の標準ライブラリだけで動く |
 | Pi `homectl-hue` | Hue 電球を BLE で操作する。[HueBLE](https://pypi.org/project/HueBLE) を入れた venv の python で `homectl hue …` から呼ばれる |
-| Pi `homectl-ssh` | `authorized_keys` の `command=` から呼ぶ。`homectl ac …` / `hue …` / `discover` だけを通す。シェルは通さない |
+| Pi `homectl-ssh` | `authorized_keys` の `command=` から呼ぶ。`homectl ac …` / `hue …` / `light …` / `discover` だけを通す。シェルは通さない |
 | VPS `homectl` | Pi に SSH して引数を渡すだけ |
 | スキル `homectl` | Claude にエアコンと照明の確認・操作のしかたを教える |
 
@@ -52,6 +53,41 @@ homectl hue off
 - ペアリングは BlueZ に残るので、2 回目からは何もしなくてよい。
 - Pi が接続しているあいだは、スマホの Hue アプリからはつながらないことがある。
 - 確かめたのは Hue white (LWA002) だけ。
+
+## Smart Life (Tuya) の照明 (ドラフト)
+
+Smart Life アプリ (Tuya) で操作できる Wi-Fi 照明を、LAN 内で直接操作する。ニトリ「スマート LED シーリングライト ネクト」を想定。実機ではまだ試していない。
+
+```sh
+homectl light discover                              # Tuya 機器のブロードキャストを 15 秒聞く (id と版が分かる)
+homectl light status
+homectl light on --brightness 80 --color-temp 20    # 明るさ 1-100、色温度 0 (電球色) - 100 (昼光色)
+homectl light off
+```
+
+- プロトコル 3.3 / 3.4 に対応。3.5 は未対応。暗号 (AES) も標準ライブラリだけで書いてある。
+- 操作には機器の **device id** と **local_key** が要る。local_key は Tuya のクラウドにしかないので、一度だけ取り出す。アプリで機器を登録し直すと local_key は変わる。
+  - `vps/homectl-tuya-keys` (VPS や PC で。`pip install tuya-device-sharing-sdk cryptography` が要る): Home Assistant の Tuya 連携と同じ QR ログインを使う。Smart Life アプリの「ユーザーコード」を渡し、出てきた QR をアプリで読むと、照明の id と local_key をファイルに書く (表示はしない)。
+    ```sh
+    homectl-tuya-keys <ユーザーコード> --out light.json
+    homectl light configure < light.json     # Pi で。VPS からなら: homectl light configure < light.json
+    rm light.json
+    ```
+  - または [tinytuya](https://github.com/jasonacox/tinytuya) の `python -m tinytuya wizard` (Tuya IoT Platform の開発者アカウントが要る)。
+- 設定 (`~/.config/homectl/homectl.json`、権限 600)。`light configure` が書く。IP を省くと最初の操作のときに LAN で探して覚える:
+
+```json
+{
+  "light": {
+    "ip": "192.168.0.20",
+    "id": "<device id>",
+    "key": "<local_key>",
+    "version": "3.3"
+  }
+}
+```
+
+DP (データポイント) は Tuya の照明 (カテゴリ `dj`) の標準 (20 電源 / 21 モード / 22 明るさ 10–1000 / 23 色温度 0–1000) を使う。機種で違うときは `"dps": {"power": "1", "mode": "2", "brightness": "3", "color_temp": "4"}` と `"range": {"brightness": [25, 255], "color_temp": [0, 255]}` で上書きする。`homectl light status` の `raw` に機器の生の DP が出るので、それを見て決める。
 
 ## 対応機器
 
@@ -112,4 +148,4 @@ dev-session-mcp からは **host-network** プロファイルで `homectl` を�
 
 ## 設定
 
-環境ごとの値 (ホスト名・ユーザー・鍵の場所・機器の IP・Hue 電球のアドレス) はコードに書かず、VPS の `/etc/homectl/homectl-vps.conf` と Pi の `~/.config/homectl/homectl.json` に置く。
+環境ごとの値 (ホスト名・ユーザー・鍵の場所・機器の IP・Hue 電球のアドレス・Tuya 照明の local_key) はコードに書かず、VPS の `/etc/homectl/homectl-vps.conf` と Pi の `~/.config/homectl/homectl.json` に置く。

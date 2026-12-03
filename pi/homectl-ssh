@@ -7,6 +7,6 @@ import sys
 args = shlex.split(os.environ.get("SSH_ORIGINAL_COMMAND", ""))
 if args[:1] == ["homectl"]:
     args = args[1:]
-if not args or args[0] not in ("ac", "hue", "discover"):
-    sys.exit("homectl-ssh: 使えるのは homectl ac ... / hue ... / discover だけ")
+if not args or args[0] not in ("ac", "hue", "light", "discover"):
+    sys.exit("homectl-ssh: 使えるのは homectl ac ... / hue ... / light ... / discover だけ")
 os.execv("/usr/local/bin/homectl", ["homectl", *args])

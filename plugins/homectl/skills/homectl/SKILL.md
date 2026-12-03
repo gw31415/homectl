@@ -57,3 +57,15 @@ description: ユーザーの部屋のエアコン (ECHONET Lite) と Philips Hue
 - `homectl: … から応答がない` や `エアコンが見つからない` が出たら、エアコンか Pi が LAN から外れている。ユーザーに伝えて止める。何度も実行しない。
 - `Hue 電球 … が見つからない` が出たら、電球の電源 (壁スイッチ) が切れている可能性が高い。ユーザーに伝えて止める。
 - `ssh: …` で失敗したら、Pi が Tailscale に出ていない。ユーザーに伝えて止める。
+
+## ニトリの照明 (Smart Life / Tuya、ドラフト)
+
+Smart Life アプリ (Tuya) の照明を LAN 内で操作する。まだ実機で確かめていないので、失敗したらエラーをそのままユーザーに伝えて止める。
+
+| やりたいこと | コマンド |
+|---|---|
+| 状態を見る | `homectl light status` |
+| つける / 消す | `homectl light on` / `homectl light off` |
+| 明るさ・色を変える | `homectl light set --brightness 60 --color-temp 30` (どちらも %、色温度は 0 が電球色) |
+
+`照明の設定がない` と出たら、Pi の設定ファイルに照明の id と local_key がまだない。ユーザーに伝える。

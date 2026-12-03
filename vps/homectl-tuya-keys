@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Smart Life (Tuya) アカウントから照明の device id と local_key を取り出す (1 回だけ使う)。
+
+Home Assistant の Tuya 連携と同じ QR ログインを使うので、Tuya の開発者登録は要らない。
+要るもの: pip install tuya-device-sharing-sdk cryptography (Pi Zero では重いので VPS や PC で動かす)
+
+  homectl-tuya-keys <ユーザーコード> --out light.json [--pick 名前の一部]
+
+1. 標準エラーに QR の中身 (tuyaSmart--qrLogin?token=...) を出す。QR コードにして Smart Life アプリで読む。
+2. ログインが許可されたら機器の一覧 (名前・カテゴリ・id) を標準エラーに出す。local_key は表示しない。
+3. --pick に合う機器 (無ければカテゴリ dj = 照明 の最初の 1 台) を {"id", "key", "name"} として --out に書く (権限 600)。
+   Pi には `homectl light configure < light.json` で入れる。
+4. 最後にこのログインを無効にする。
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+from tuya_sharing import LoginControl, Manager, SharingTokenListener, UserRepository
+
+# Home Assistant の Tuya 連携と同じ値 (homeassistant/components/tuya/const.py)
+CLIENT_ID = "HA_3y9q4ak7g4ephrvke"
+SCHEMA = "haauthorize"
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("user_code")
+    p.add_argument("--out", required=True)
+    p.add_argument("--pick", help="機器名の一部")
+    p.add_argument("--wait", type=int, default=300, help="QR を読むまで待つ秒数")
+    a = p.parse_args()
+
+    login = LoginControl()
+    r = login.qr_code(CLIENT_ID, SCHEMA, a.user_code)
+    if not r.get("success"):
+        sys.exit(f"QR を作れなかった: {r.get('msg') or r}")
+    token = r["result"]["qrcode"]
+    log(f"QR: tuyaSmart--qrLogin?token={token}")
+
+    end = time.time() + a.wait
+    while True:
+        ok, info = login.login_result(token, CLIENT_ID, a.user_code)
+        if ok:
+            break
+        if time.time() > end:
+            sys.exit("時間切れ (QR が読まれなかった)")
+        time.sleep(2)
+    log("ログイン OK")
+
+    class Quiet(SharingTokenListener):
+        def update_token(self, token_info):
+            pass
+
+    mgr = Manager(CLIENT_ID, a.user_code, info["terminal_id"], info["endpoint"],
+                  {k: info.get(k) for k in ("t", "uid", "expire_time", "access_token", "refresh_token")}, Quiet())
+    try:
+        mgr.update_device_cache()
+        devices = list(mgr.device_map.values())
+        for d in devices:
+            log(f"- {d.name}  category={d.category}  product={d.product_name}  online={d.online}  id={d.id}")
+        cand = [d for d in devices if a.pick and a.pick in d.name] or [d for d in devices if d.category == "dj"]
+        if not cand:
+            sys.exit("照明が見つからない (--pick で名前を指定する)")
+        d = cand[0]
+        fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"id": d.id, "key": d.local_key, "name": d.name}, f, ensure_ascii=False)
+        log(f"書いた: {a.out} ({d.name}, id={d.id})")
+    finally:
+        try:
+            UserRepository(mgr.customer_api).unload(info["terminal_id"])
+            log("ログインを無効にした")
+        except Exception as e:  # noqa: BLE001
+            log(f"ログインの無効化に失敗: {e}")
+
+
+if __name__ == "__main__":
+    main()
