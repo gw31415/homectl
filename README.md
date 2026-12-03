@@ -16,10 +16,9 @@ flowchart LR
 
 | 部分 | やること |
 |---|---|
-| Pi `homectl` | ECHONET Lite で家電の状態を読み、設定する。Python の標準ライブラリだけで動く |
-| Pi `homectl-hue` | Hue 電球を BLE で操作する。[HueBLE](https://pypi.org/project/HueBLE) を入れた venv の python で `homectl hue …` から呼ばれる |
-| Pi `homectl-homekit` | HomeKit ブリッジとして常駐し、Apple の「ホーム」から家電を操作できるようにする ([HAP-python](https://github.com/ikalchev/HAP-python))。下の「Apple のホーム」 |
-| Pi `homectl-ssh` | `authorized_keys` の `command=` から呼ぶ。`homectl ac …` / `hue …` / `light …` / `discover` だけを通す。シェルは通さない |
+| Pi `homectl` | Go で書いた 1 つのバイナリ (依存なし、約 10 MB)。エアコン (ECHONET Lite)、Tuya の照明、Hue 電球 (BlueZ の D-Bus 経由で BLE) を操作する |
+| Pi `homectl homekit` | HomeKit ブリッジとして常駐し、Apple の「ホーム」から家電を操作できるようにする ([brutella/hap](https://github.com/brutella/hap))。下の「Apple のホーム」 |
+| Pi `homectl-ssh` | `homectl` へのシンボリックリンク。この名前で呼ぶと `authorized_keys` の `command=` の入口になり、`homectl ac …` / `hue …` / `light …` / `discover` だけを通す。シェルは通さない |
 | VPS `homectl` | Pi に SSH して引数を渡すだけ |
 | スキル `homectl` | Claude にエアコンと照明の確認・操作のしかたを教える |
 
@@ -49,7 +48,7 @@ homectl hue set desk --ct 370                 # 色温度 (mired, 153-500)。対
 homectl hue off
 ```
 
-電球ごとに 1 行、`{"name", "address", "model", "power", "brightness", "ct"}` の JSON を出す。接続は毎回つないで切る (2 回目以降は 2 秒ほど)。
+電球ごとに 1 行、`{"name", "address", "model", "power", "brightness", "ct"}` の JSON を出す。接続は毎回つないで切る。GATT の UUID と値の形は [HueBLE](https://github.com/flip-dots/HueBLE) に合わせてある。
 
 - 最初の接続でペアリングする。電球がペアリングを受け付けるのは、工場出荷状態か、Hue アプリで「検出可能」にしたときだけ。リセットすると Bluetooth アドレスが変わる。
 - ペアリングは BlueZ に残るので、2 回目からは何もしなくてよい。
@@ -104,15 +103,11 @@ DP (データポイント) は Tuya の照明 (カテゴリ `dj`) の標準 (20 
 - 設定にある家電だけを出す (エアコンは LAN で見つかったときだけ)。
 - ホームからの操作はすぐ受け付けて、裏で順に送る。スライダーで続けて動かしたときは最後の値だけ送る。Hue は 1 回数秒かかる。
 - ホーム以外 (CLI・VPS・メーカーのアプリ) での変更は、定期的に読んで映す。既定はエアコンと照明 60 秒、Hue 600 秒 (Bluetooth をつなぐあいだスマホの Hue アプリが使えなくなるので長め)。
-- 毎回 Python を起動しないので、`homectl` コマンドより速い。ECHONET Lite のポートや Hue の接続は CLI と取り合わないようにしてある。
+- ECHONET Lite のポートや Hue の接続は CLI と取り合わないようにしてある。
 
-入れかた (Raspberry Pi OS / Debian。重い依存は apt から入れるので Pi Zero でもコンパイルは要らない):
+入れかた (`homectl` を `/usr/local/bin` に入れたあと。下の「セットアップ」):
 
 ```sh
-sudo apt install python3-cryptography python3-orjson python3-zeroconf python3-h11 python3-bleak
-python3 -m venv --system-site-packages ~/.local/share/homectl/homekit-venv
-~/.local/share/homectl/homekit-venv/bin/pip install HAP-python HueBLE
-sudo install -m755 pi/homectl pi/homectl-homekit /usr/local/bin/
 sudo install -m644 pi/homectl-homekit@.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now homectl-homekit@$USER
@@ -121,7 +116,8 @@ journalctl -u homectl-homekit@$USER | grep コード     # ペアリングのコ
 
 ホームアプリの「+」→「アクセサリを追加」→「その他のオプション」で「homectl」を選び、上のコードを入れる。
 
-- ペアリングの情報は `~/.local/share/homectl/homekit.state` (権限 600)。ホームから消して付け直すときは、このファイルを消してサービスを再起動する (コードも変わる)。
+- ペアリングの情報は `~/.local/share/homectl/homekit/` (権限 700)。ホームから消して付け直すときは、このディレクトリを消してサービスを再起動する (コードも変わる)。
+- 以前の Python (HAP-python) 版から入れ替えたときは、初回起動時に `~/.local/share/homectl/homekit.state` を読んで同じ鍵・同じ番号 (aid / iid) で引き継ぐので、ペアリングし直さなくてよい。古いファイルは消さない。
 - 任意の設定 (`~/.config/homectl/homectl.json`): `"homekit": {"name": "homectl", "port": 51826, "poll": {"aircon": 60, "light": 60, "hue": 600}}`
 - Pi の UDP 5353 (mDNS) と TCP 51826 が LAN から届くこと。
 
@@ -136,23 +132,32 @@ journalctl -u homectl-homekit@$USER | grep コード     # ペアリングのコ
 
 Pi とエアコンが同じ LAN にいること。UDP 3610 (マルチキャスト 224.0.23.0) が通ること。
 
+ビルドは Go があればどこでも (Mac でも) できる。Pi Zero (ARMv6) 向け:
+
 ```sh
-sudo install -m755 pi/homectl pi/homectl-ssh /usr/local/bin/
+make pi        # = GOOS=linux GOARCH=arm GOARM=6 CGO_ENABLED=0 go build -o dist/homectl-linux-armv6 ./cmd/homectl
+scp dist/homectl-linux-armv6 <Pi>:/tmp/homectl
+```
+
+Pi で:
+
+```sh
+sudo install -m755 /tmp/homectl /usr/local/bin/homectl
+sudo ln -sf homectl /usr/local/bin/homectl-ssh
 homectl discover      # エアコン (0130xx) が出れば OK
 homectl ac status
 ```
 
-Hue を使うなら、Bluetooth を有効にして HueBLE の venv を作る (Pi Zero W でも 2 分ほど、コンパイル不要)。
+64bit の OS なら `make arm64`。Python も venv も要らない。
+
+Hue を使うなら、Bluetooth (BlueZ) を有効にする。
 
 ```sh
 sudo rfkill unblock bluetooth && bluetoothctl power on
-python3 -m venv ~/.local/share/homectl/hue-venv
-~/.local/share/homectl/hue-venv/bin/pip install HueBLE
-sudo install -m755 pi/homectl-hue /usr/local/bin/
 homectl hue discover
 ```
 
-見つけたアドレスに名前を付けて `~/.config/homectl/homectl.json` に書く (venv が別の場所なら `"python"` で指す):
+見つけたアドレスに名前を付けて `~/.config/homectl/homectl.json` に書く:
 
 ```json
 {"hue": {"lights": {"desk": "XX:XX:XX:XX:XX:XX"}}}

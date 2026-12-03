@@ -10,11 +10,11 @@ After=network-online.target bluetooth.service
 User=%i
 # Hue 用。Bluetooth が rfkill でソフトブロックされていたら外す (失敗しても続ける)
 ExecStartPre=-+/usr/sbin/rfkill unblock bluetooth
-ExecStart=/home/%i/.local/share/homectl/homekit-venv/bin/python /usr/local/bin/homectl-homekit
+ExecStart=/usr/local/bin/homectl homekit
 Restart=on-failure
 RestartSec=10
 Nice=5
-MemoryMax=200M
+MemoryMax=100M
 
 [Install]
 WantedBy=multi-user.target
