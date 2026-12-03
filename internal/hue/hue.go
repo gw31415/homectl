@@ -340,6 +340,11 @@ func Control(name, addr, action string, brightness, ct *int) (*State, error) {
 		return nil, err
 	}
 	defer k.close()
+	// 状態は書く前に読む。書いた直後は電球がフェード中で、途中の明るさが返るため。書いた値は後で上書きする
+	st, err := k.state(name, addr)
+	if err != nil || action == "status" {
+		return st, err
+	}
 	if action == "on" {
 		if err := k.write(uuidPower, []byte{1}); err != nil {
 			return nil, err
@@ -366,7 +371,19 @@ func Control(name, addr, action string, brightness, ct *int) (*State, error) {
 			return nil, err
 		}
 	}
-	return k.state(name, addr)
+	if brightness != nil {
+		v := max(1, min(100, *brightness))
+		st.Brightness = &v
+	}
+	if ct != nil && st.CT != nil {
+		v := max(153, min(500, *ct))
+		st.CT = &v
+	}
+	if action == "on" || action == "off" {
+		p := action
+		st.Power = &p
+	}
+	return st, nil
 }
 
 // Found は探索で見つかった電球。

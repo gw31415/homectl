@@ -292,6 +292,11 @@ type Settings struct {
 
 func (el *EL) AirconSet(ip string, s Settings) error {
 	var props []Prop
+	// 電源オンは先に送る。止まっている間に送ったモードと温度は、受け付けても無視される (エオリアで確認)
+	turnOn := s.Power != nil && *s.Power
+	if turnOn {
+		props = append(props, Prop{0x80, []byte{0x30}})
+	}
 	if s.Mode != "" {
 		props = append(props, Prop{0xB0, []byte{Modes[s.Mode]}})
 	}
@@ -301,12 +306,8 @@ func (el *EL) AirconSet(ip string, s Settings) error {
 	if s.Fan != "" {
 		props = append(props, Prop{0xA0, []byte{Fan[s.Fan]}})
 	}
-	if s.Power != nil {
-		v := byte(0x31)
-		if *s.Power {
-			v = 0x30
-		}
-		props = append(props, Prop{0x80, []byte{v}})
+	if s.Power != nil && !*s.Power {
+		props = append(props, Prop{0x80, []byte{0x31}})
 	}
 	// 1 プロパティずつ SetC (まとめると一部だけ拒否されたときに分かりにくい)
 	for _, p := range props {
@@ -316,6 +317,9 @@ func (el *EL) AirconSet(ip string, s Settings) error {
 		}
 		if f.ESV != 0x71 {
 			return fmt.Errorf("設定を拒否された (EPC 0x%02X=%x)", p.EPC, p.EDT)
+		}
+		if turnOn && p.EPC == 0x80 && len(props) > 1 {
+			time.Sleep(time.Second) // 立ち上がるのを待つ
 		}
 	}
 	return nil
