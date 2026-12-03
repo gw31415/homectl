@@ -347,7 +347,11 @@ func lightCmd(args []string) error {
 	}
 	st, err := lc.Apply(power, bri, ct)
 	if err != nil {
-		return err
+		// 照明は最初の接続をときどき切る。少し待って 1 回だけやり直す
+		time.Sleep(time.Second)
+		if st, err = lc.Apply(power, bri, ct); err != nil {
+			return err
+		}
 	}
 	printJSON(st, false)
 	return nil
