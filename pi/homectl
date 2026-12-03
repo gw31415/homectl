@@ -8,6 +8,7 @@
   homectl ac off
   homectl ac set [--mode ...] [--temp ...] [--fan ...]   # 電源はそのまま
   homectl discover                                        # ECHONET Lite 機器を探す
+  homectl hue ...                                         # Philips Hue (Bluetooth)。homectl-hue に渡す
 """
 import argparse
 import json
@@ -178,7 +179,20 @@ def ac_set(el, ip, power=None, mode=None, temp=None, fan=None):
             sys.exit(f"homectl: 設定を拒否された (EPC 0x{epc:02X}={edt.hex()})")
 
 
+def hue(args):
+    """Hue は HueBLE (標準ライブラリ外) が要るので、それを入れた venv の python で homectl-hue を動かす。"""
+    py = os.environ.get("HOMECTL_HUE_PYTHON") or load_conf().get("hue", {}).get("python") \
+        or os.path.expanduser("~/.local/share/homectl/hue-venv/bin/python")
+    helper = os.path.join(os.path.dirname(os.path.realpath(__file__)), "homectl-hue")
+    if not os.path.exists(py):
+        sys.exit(f"homectl: HueBLE の venv がない ({py})")
+    os.execv(py, [py, helper, *args])
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["hue"]:
+        hue(argv[1:])
     p = argparse.ArgumentParser(prog="homectl", description="LAN 内の家電を操作する")
     sub = p.add_subparsers(dest="cmd", required=True)
     ac = sub.add_parser("ac", help="エアコン (ECHONET Lite)")
@@ -187,6 +201,7 @@ def main(argv=None):
     ac.add_argument("--temp", type=int, choices=range(16, 31), metavar="16-30")
     ac.add_argument("--fan", choices=list(FAN))
     sub.add_parser("discover", help="ECHONET Lite 機器を探す")
+    sub.add_parser("hue", help="Philips Hue (Bluetooth)。homectl hue -h を参照")
     a = p.parse_args(argv)
 
     el = EL()

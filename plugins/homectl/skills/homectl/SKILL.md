@@ -1,11 +1,11 @@
 ---
 name: homectl
-description: ユーザーの部屋のエアコンを homectl (Raspberry Pi 経由の ECHONET Lite) で確認・操作する。「エアコンをつけて/消して」「冷房 26 度に」「今の室温は?」などと頼まれたときに使う。
+description: ユーザーの部屋のエアコン (ECHONET Lite) と Philips Hue 電球 (Bluetooth) を homectl (Raspberry Pi 経由) で確認・操作する。「エアコンをつけて/消して」「冷房 26 度に」「今の室温は?」「電気を消して」「明るさ 30% に」などと頼まれたときに使う。
 ---
 
 # homectl
 
-部屋の Raspberry Pi が LAN 内の家電を ECHONET Lite で操作する。別のホスト (VPS など) に置いた `homectl` コマンドが Tailscale 越しに Pi へ SSH して実行する (https://github.com/gw31415/homectl)。
+部屋の Raspberry Pi がエアコンを ECHONET Lite で、Hue 電球を Bluetooth で操作する。別のホスト (VPS など) に置いた `homectl` コマンドが Tailscale 越しに Pi へ SSH して実行する (https://github.com/gw31415/homectl)。
 
 ## 呼び方
 
@@ -35,9 +35,25 @@ description: ユーザーの部屋のエアコンを homectl (Raspberry Pi 経�
 
 `room_temp` は室温、`outdoor_temp` は外気温。ユーザーにはこの JSON を貼らず、要点を文章で伝える。
 
+## Hue 電球
+
+| やりたいこと | コマンド |
+|---|---|
+| 状態を見る | `homectl hue status` |
+| つける / 消す | `homectl hue on` / `homectl hue off` |
+| 明るさを決めてつける | `homectl hue on --brightness 30` (1–100 %) |
+| 電源はそのまま変える | `homectl hue set --brightness 80` / `--ct 370` |
+| 近くの電球を探す | `homectl hue discover` |
+
+- 名前を付けない (`homectl hue off`) と設定にある電球すべて。1 つだけなら `homectl hue off desk` のように名前を付ける。名前は `status` の `name` で分かる。
+- `--ct` は色温度 (mired、153–500、小さいほど青白い)。白色だけの電球 (`ct` が null) では使えない。
+- 電球ごとに 1 行 JSON を出す: `{"name": "desk", "power": "on", "brightness": 50, "ct": null, ...}`。
+- 1 回 5–20 秒かかる。
+
 ## 注意
 
 - ユーザーが頼んだ操作だけをする。頼まれていないのに電源を切ったり、モードを変えたりしない。
 - 「暑い」「寒い」だけなら、まず `status` を見て、何をするか一言確認してから変える。
 - `homectl: … から応答がない` や `エアコンが見つからない` が出たら、エアコンか Pi が LAN から外れている。ユーザーに伝えて止める。何度も実行しない。
+- `Hue 電球 … が見つからない` が出たら、電球の電源 (壁スイッチ) が切れている可能性が高い。ユーザーに伝えて止める。
 - `ssh: …` で失敗したら、Pi が Tailscale に出ていない。ユーザーに伝えて止める。
