@@ -1,6 +1,6 @@
 # homectl
 
-Raspberry Pi から LAN 内の家電を標準プロトコルで操作し、Claude から呼べるようにする。いまはエアコン (ECHONET Lite) と Philips Hue の Bluetooth 電球 (ブリッジなし、BLE で直接) に対応。ニトリ「ネクト」など Smart Life (Tuya) の Wi-Fi 照明はドラフト。赤外線もクラウド API も使わない。
+Raspberry Pi から LAN 内の家電を標準プロトコルで操作し、Claude から呼べるようにする。いまはエアコン (ECHONET Lite) と Philips Hue の Bluetooth 電球 (ブリッジなし、BLE で直接) に対応。ニトリ「ネクト」など Smart Life (Tuya) の Wi-Fi 照明にも対応。赤外線もクラウド API も使わない。
 
 ```mermaid
 flowchart LR
@@ -8,7 +8,7 @@ flowchart LR
     V -->|SSH / Tailscale<br/>homectl 専用の鍵| P[Raspberry Pi<br/>homectl-ssh → homectl]
     P -->|ECHONET Lite<br/>UDP 3610| A[エアコン]
     P -->|Bluetooth LE| H[Hue 電球]
-    P -.->|Tuya ローカル<br/>TCP 6668| L["照明 (ドラフト)"]
+    P -.->|Tuya ローカル<br/>TCP 6668| L["Wi-Fi 照明 (Tuya)"]
 ```
 
 ## しくみ
@@ -54,9 +54,9 @@ homectl hue off
 - Pi が接続しているあいだは、スマホの Hue アプリからはつながらないことがある。
 - 確かめたのは Hue white (LWA002) だけ。
 
-## Smart Life (Tuya) の照明 (ドラフト)
+## Smart Life (Tuya) の照明
 
-Smart Life アプリ (Tuya) で操作できる Wi-Fi 照明を、LAN 内で直接操作する。ニトリ「スマート LED シーリングライト ネクト」を想定。実機ではまだ試していない。
+Smart Life アプリ (Tuya) で操作できる Wi-Fi 照明を、LAN 内で直接操作する。ニトリ「スマート LED シーリングライト ネクト」(プロトコル 3.3) で確かめた。3.4 は偽の機器でしか試していない。
 
 ```sh
 homectl light discover                              # Tuya 機器のブロードキャストを 15 秒聞く (id と版が分かる)

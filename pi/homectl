@@ -10,7 +10,7 @@
   homectl discover                                        # ECHONET Lite 機器を探す
   homectl hue ...                                         # Philips Hue (Bluetooth)。homectl-hue に渡す
 
-照明 (ドラフト): Tuya ローカル (Smart Life アプリの機器。ニトリ「ネクト」など)。
+照明: Tuya ローカル (Smart Life アプリの機器。ニトリ「ネクト」など)。
 
   homectl light status
   homectl light on [--brightness 1-100] [--color-temp 0-100]
@@ -196,7 +196,7 @@ def ac_set(el, ip, power=None, mode=None, temp=None, fan=None):
 
 
 # --- 照明 (Tuya ローカル。ニトリ「ネクト」など Smart Life アプリの機器) -------------
-# ドラフト: プロトコル 3.3 / 3.4 に対応。3.5 (AES-GCM) は未対応。
+# プロトコル 3.3 / 3.4 に対応 (3.3 はネクトで確認済み)。3.5 (AES-GCM) は未対応。
 # 鍵 (local_key) と device id は Tuya のクラウドからしか取れないので、設定ファイルに書いておく。
 
 def _aes_tables():
@@ -561,7 +561,7 @@ def main(argv=None):
     ac.add_argument("--fan", choices=list(FAN))
     sub.add_parser("discover", help="ECHONET Lite 機器を探す")
     sub.add_parser("hue", help="Philips Hue (Bluetooth)。homectl hue -h を参照")
-    li = sub.add_parser("light", help="照明 (Tuya ローカル、ドラフト)")
+    li = sub.add_parser("light", help="照明 (Tuya ローカル。ニトリ「ネクト」など)")
     li.add_argument("action", choices=["status", "on", "off", "set", "discover", "configure"])
     li.add_argument("--brightness", type=int, choices=range(1, 101), metavar="1-100")
     li.add_argument("--color-temp", dest="color_temp", type=int, choices=range(0, 101), metavar="0-100",
