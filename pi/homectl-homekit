@@ -31,6 +31,7 @@ from pyhap.accessory import Accessory, Bridge
 from pyhap.accessory_driver import AccessoryDriver
 from pyhap.const import CATEGORY_LIGHTBULB, CATEGORY_THERMOSTAT
 
+sys.dont_write_bytecode = True  # /usr/local/bin などに __pycache__ を作らない
 BIN = os.path.dirname(os.path.realpath(__file__))
 STATE = os.path.expanduser(os.environ.get("HOMECTL_HOMEKIT_STATE", "~/.local/share/homectl/homekit.state"))
 log = logging.getLogger("homectl-homekit")
