@@ -1,0 +1,12 @@
+{
+  "name": "homectl",
+  "description": "Raspberry Pi 経由で LAN 内の家電を操作する Claude 用スキル",
+  "owner": { "name": "gw31415" },
+  "plugins": [
+    {
+      "name": "homectl",
+      "source": "./plugins/homectl",
+      "description": "エアコンの状態確認・オンオフ・温度やモードの変更を homectl で行う"
+    }
+  ]
+}

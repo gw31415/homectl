@@ -1,0 +1,16 @@
+#!/bin/sh
+# Tailscale 越しに Pi へ入り、homectl (LAN 内の家電操作) を実行する。
+# Pi 側の authorized_keys でこの鍵は homectl-ssh しか実行できない。
+# 設定: /etc/homectl/homectl-vps.conf (例: vps/homectl-vps.conf.example)。HOMECTL_VPS_CONF で別のファイルを指せる。
+# -F /dev/null: dev-session-mcp の bwrap (user namespace) 内では root 所有の /etc/ssh/ssh_config.d が
+# 所有者不明に見えて ssh が拒否するため、設定ファイルを読まない。
+set -eu
+conf=${HOMECTL_VPS_CONF:-/etc/homectl/homectl-vps.conf}
+[ -r "$conf" ] && . "$conf"
+: "${HOMECTL_HOST:?HOMECTL_HOST を $conf に書く}"
+: "${HOMECTL_USER:?HOMECTL_USER を $conf に書く}"
+: "${HOMECTL_KEY:?HOMECTL_KEY を $conf に書く}"
+: "${HOMECTL_KNOWN_HOSTS:?HOMECTL_KNOWN_HOSTS を $conf に書く}"
+exec /usr/bin/ssh -F /dev/null -T -i "$HOMECTL_KEY" -o IdentitiesOnly=yes -o BatchMode=yes \
+  -o UserKnownHostsFile="$HOMECTL_KNOWN_HOSTS" -o StrictHostKeyChecking=yes \
+  -o ConnectTimeout=10 "$HOMECTL_USER@$HOMECTL_HOST" -- homectl "$@"

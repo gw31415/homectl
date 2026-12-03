@@ -1,0 +1,5 @@
+# /etc/homectl/homectl-vps.conf (sh の変数として読まれる)
+HOMECTL_HOST=raspberrypi                          # Pi の tailnet 名
+HOMECTL_USER=pi                                   # Pi のユーザー
+HOMECTL_KEY=/home/ubuntu/.ssh/homectl_ed25519     # homectl 専用の鍵
+HOMECTL_KNOWN_HOSTS=/home/ubuntu/.ssh/known_hosts.homectl

@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""homectl: LAN 内の家電を標準プロトコルで操作する。
+
+エアコン: ECHONET Lite (UDP 3610)。標準ライブラリだけで動く。
+
+  homectl ac status
+  homectl ac on  [--mode auto|cool|heat|dry|fan] [--temp 16-30] [--fan auto|1-8]
+  homectl ac off
+  homectl ac set [--mode ...] [--temp ...] [--fan ...]   # 電源はそのまま
+  homectl discover                                        # ECHONET Lite 機器を探す
+"""
+import argparse
+import json
+import os
+import select
+import socket
+import struct
+import sys
+import time
+
+EL_PORT = 3610
+EL_MCAST = "224.0.23.0"
+CONF = os.environ.get("HOMECTL_CONF", os.path.expanduser("~/.config/homectl/homectl.json"))
+AIRCON_EOJ = "013001"
+
+MODES = {"auto": 0x41, "cool": 0x42, "heat": 0x43, "dry": 0x44, "fan": 0x45, "other": 0x40}
+MODE_NAMES = {v: k for k, v in MODES.items()}
+FAN = {"auto": 0x41, **{str(i): 0x30 + i for i in range(1, 9)}}
+FAN_NAMES = {v: k for k, v in FAN.items()}
+
+
+class EL:
+    def __init__(self):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("", EL_PORT))  # 機器は 3610 番へ返すので、ここで受ける
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                     struct.pack("4s4s", socket.inet_aton(EL_MCAST), socket.inet_aton("0.0.0.0")))
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        self.s = s
+        self.tid = int(time.time()) & 0xFFFF
+
+    def send(self, ip, deoj, esv, props):
+        """props: [(epc, bytes)]。TID を返す。"""
+        self.tid = (self.tid + 1) & 0xFFFF
+        d = bytes([0x10, 0x81]) + struct.pack(">H", self.tid) + bytes.fromhex("05FF01")
+        d += bytes.fromhex(deoj) + bytes([esv, len(props)])
+        for epc, edt in props:
+            d += bytes([epc, len(edt)]) + edt
+        self.s.sendto(d, (ip, EL_PORT))
+        return self.tid
+
+    def recv(self, timeout, tid=None, src=None):
+        """応答を 1 つ待つ。(ip, frame dict) か None。"""
+        end = time.time() + timeout
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return None
+            r, _, _ = select.select([self.s], [], [], left)
+            if not r:
+                return None
+            d, (ip, _) = self.s.recvfrom(1500)
+            f = parse(d)
+            if not f or (src and ip != src) or (tid is not None and f["tid"] != tid):
+                continue
+            return ip, f
+
+    def request(self, ip, deoj, esv, props, tries=3, timeout=2.0):
+        for _ in range(tries):
+            tid = self.send(ip, deoj, esv, props)
+            got = self.recv(timeout, tid=tid, src=ip)
+            if got:
+                return got[1]
+        sys.exit(f"homectl: {ip} から応答がない")
+
+
+def parse(d):
+    if len(d) < 12 or d[0:2] != b"\x10\x81":
+        return None
+    f = {"tid": struct.unpack(">H", d[2:4])[0], "seoj": d[4:7].hex(), "esv": d[10], "props": {}}
+    i = 12
+    for _ in range(d[11]):
+        if i + 2 > len(d):
+            return None
+        epc, pdc = d[i], d[i + 1]
+        f["props"][epc] = d[i + 2:i + 2 + pdc]
+        i += 2 + pdc
+    return f
+
+
+def discover(el, timeout=3.0):
+    """{ip: [eoj, ...]}"""
+    el.send(EL_MCAST, "0EF001", 0x62, [(0xD6, b"")])
+    found = {}
+    end = time.time() + timeout
+    while time.time() < end:
+        got = el.recv(end - time.time())
+        if not got:
+            break
+        ip, f = got
+        inst = f["props"].get(0xD6)
+        if f["esv"] == 0x72 and inst:
+            found[ip] = [inst[1 + k * 3:4 + k * 3].hex() for k in range(inst[0])]
+    return found
+
+
+def load_conf():
+    try:
+        with open(CONF) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def save_conf(conf):
+    try:
+        os.makedirs(os.path.dirname(CONF), exist_ok=True)
+        with open(CONF + ".tmp", "w") as f:
+            json.dump(conf, f, indent=2)
+        os.replace(CONF + ".tmp", CONF)
+    except OSError:
+        pass  # 書けなくても動作は続ける (次回また探す)
+
+
+def aircon_ip(el):
+    conf = load_conf()
+    ip = conf.get("aircon")
+    if ip:
+        tid = el.send(ip, AIRCON_EOJ, 0x62, [(0x80, b"")])
+        if el.recv(1.5, tid=tid, src=ip):
+            return ip
+    for cand, eojs in discover(el).items():
+        if AIRCON_EOJ in eojs:
+            conf["aircon"] = cand
+            save_conf(conf)
+            return cand
+    sys.exit("homectl: エアコンが見つからない")
+
+
+def ac_status(el, ip):
+    f = el.request(ip, AIRCON_EOJ, 0x62,
+                   [(e, b"") for e in (0x80, 0xB0, 0xB3, 0xA0, 0xBB, 0xBE)])
+    p = f["props"]
+
+    def temp(b):
+        if not b or b[0] in (0x7E, 0x7F, 0x80, 0xFD):
+            return None
+        return struct.unpack("b", b)[0]
+
+    return {
+        "ip": ip,
+        "power": {0x30: "on", 0x31: "off"}.get(p.get(0x80, b"\0")[0], "unknown"),
+        "mode": MODE_NAMES.get(p.get(0xB0, b"\0")[0], "unknown"),
+        "target_temp": temp(p.get(0xB3)),
+        "fan": FAN_NAMES.get(p.get(0xA0, b"\0")[0], "unknown"),
+        "room_temp": temp(p.get(0xBB)),
+        "outdoor_temp": temp(p.get(0xBE)),
+    }
+
+
+def ac_set(el, ip, power=None, mode=None, temp=None, fan=None):
+    props = []
+    if mode:
+        props.append((0xB0, bytes([MODES[mode]])))
+    if temp is not None:
+        props.append((0xB3, bytes([temp])))
+    if fan:
+        props.append((0xA0, bytes([FAN[fan]])))
+    if power is not None:
+        props.append((0x80, bytes([0x30 if power else 0x31])))
+    if not props:
+        return
+    # 1 プロパティずつ SetC (まとめると一部だけ拒否されたときに分かりにくい)
+    for epc, edt in props:
+        f = el.request(ip, AIRCON_EOJ, 0x61, [(epc, edt)])
+        if f["esv"] != 0x71:
+            sys.exit(f"homectl: 設定を拒否された (EPC 0x{epc:02X}={edt.hex()})")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="homectl", description="LAN 内の家電を操作する")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    ac = sub.add_parser("ac", help="エアコン (ECHONET Lite)")
+    ac.add_argument("action", choices=["status", "on", "off", "set"])
+    ac.add_argument("--mode", choices=[m for m in MODES if m != "other"])
+    ac.add_argument("--temp", type=int, choices=range(16, 31), metavar="16-30")
+    ac.add_argument("--fan", choices=list(FAN))
+    sub.add_parser("discover", help="ECHONET Lite 機器を探す")
+    a = p.parse_args(argv)
+
+    el = EL()
+    if a.cmd == "discover":
+        print(json.dumps(discover(el), indent=2))
+        return
+    ip = aircon_ip(el)
+    if a.action != "status":
+        power = {"on": True, "off": False, "set": None}[a.action]
+        ac_set(el, ip, power, a.mode, a.temp, a.fan)
+        time.sleep(1)
+    print(json.dumps(ac_status(el, ip), ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
