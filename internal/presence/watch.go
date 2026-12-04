@@ -2,15 +2,15 @@ package presence
 
 // Watch は mac の機器 (iPhone など) が LAN につながった / 切れたを見張り、変わるたびに Event を出す。
 //
-//   - つながった: iPhone は Wi-Fi につなぐたびに DHCP の DISCOVER / REQUEST をブロードキャストで送る (中に MAC がある)。
-//     それを UDP 67 で待ち受けるので、つないだ瞬間に分かる。root か CAP_NET_BIND_SERVICE が要る。
+//   - つながった: iPhone は Wi-Fi につなぐと、すぐ mDNS (Bonjour) の告知を 224.0.0.251:5353 に何度も送る。
+//     それを待ち受け、送り元の IP の MAC を近隣テーブルで引いて mac なら、つないだ瞬間に分かる。
+//     (DHCP は前のアドレスを使い回すときに送らないことがあるので使わない。) 特別な権限は要らない。
 //   - 切れた: Wi-Fi から外れたときは何も流れないので、つながっているあいだだけ Interval ごとに Check で確かめ、
 //     AwayAfter のあいだ一度も見えなければ切れたとする (ロック中の iPhone はたまに答えないので余裕を持たせる)。
-//     切れているあいだは何も送らない (待ち受けるだけ)。
+//     つながっているあいだに届く mDNS も「見えた」に数える。切れているあいだは何も送らない (待ち受けるだけ)。
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"net"
 	"os"
@@ -27,7 +27,7 @@ type Event struct {
 	MAC   string    `json:"mac"`
 	State string    `json:"state"`
 	IP    string    `json:"ip,omitempty"`
-	Via   string    `json:"via"` // dhcp | neigh | mdns | sweep (つながった) / check (切れた) / start
+	Via   string    `json:"via"` // announce (mDNS の告知) | neigh | mdns | sweep (確かめて見えた) / check (切れた) / start
 	At    time.Time `json:"at"`
 }
 
@@ -37,70 +37,30 @@ type WatchOptions struct {
 	AwayAfter time.Duration // これだけ見えなければ切れたとする
 }
 
-// DHCP の要求から MAC と (分かれば) IP を取り出す。BOOTREQUEST の DISCOVER / REQUEST / INFORM 以外は ok=false。
-func parseDHCP(b []byte) (mac string, ip string, ok bool) {
-	if len(b) < 240 || b[0] != 1 || b[1] != 1 || b[2] != 6 {
-		return "", "", false
-	}
-	if binary.BigEndian.Uint32(b[236:240]) != 0x63825363 {
-		return "", "", false
-	}
-	mac = net.HardwareAddr(b[28:34]).String()
-	if ci := net.IP(b[12:16]); !ci.IsUnspecified() {
-		ip = ci.String()
-	}
-	msgType := byte(0)
-	for i := 240; i < len(b); {
-		code := b[i]
-		if code == 0 {
-			i++
-			continue
-		}
-		if code == 255 || i+1 >= len(b) {
-			break
-		}
-		l := int(b[i+1])
-		if i+2+l > len(b) {
-			break
-		}
-		v := b[i+2 : i+2+l]
-		switch {
-		case code == 53 && l == 1:
-			msgType = v[0]
-		case code == 50 && l == 4 && ip == "":
-			ip = net.IP(v).String()
-		}
-		i += 2 + l
-	}
-	switch msgType {
-	case 1, 3, 8: // DISCOVER, REQUEST, INFORM
-		return mac, ip, true
-	}
-	return "", "", false
-}
-
-// listenDHCP は mac の DHCP の要求を見るたびに IP を ch に送る。
-func listenDHCP(ctx context.Context, mac string, ch chan<- string) error {
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 67})
+// listenMDNS は mDNS のマルチキャストを待ち受け、送り元の IP を ch に送る。avahi などと同じポートを分け合う。
+func listenMDNS(ctx context.Context, ch chan<- string) error {
+	ifi, err := defaultInterface()
 	if err != nil {
-		return fmt.Errorf("UDP 67 を開けない (root か CAP_NET_BIND_SERVICE が要る): %w", err)
+		return err
+	}
+	conn, err := net.ListenMulticastUDP("udp4", ifi, &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353})
+	if err != nil {
+		return fmt.Errorf("mDNS を待ち受けられない: %w", err)
 	}
 	go func() {
 		<-ctx.Done()
 		conn.Close()
 	}()
 	go func() {
-		buf := make([]byte, 1500)
+		buf := make([]byte, 9000)
 		for {
-			n, _, err := conn.ReadFromUDP(buf)
+			_, from, err := conn.ReadFromUDP(buf)
 			if err != nil {
 				return
 			}
-			if m, ip, ok := parseDHCP(buf[:n]); ok && m == mac {
-				select {
-				case ch <- ip:
-				default:
-				}
+			select {
+			case ch <- from.IP.String():
+			default:
 			}
 		}
 	}()
@@ -111,7 +71,9 @@ type watcher struct {
 	opt   WatchOptions
 	now   func() time.Time
 	check func() (CheckResult, error)
+	macOf func(ip string) string // IP の MAC (分からなければ "")
 	emit  func(Event) error
+	cache map[string]cached
 
 	connected bool
 	ip        string
@@ -144,7 +106,31 @@ func (w *watcher) start() error {
 	return w.set(r.Present, r.IP, "start")
 }
 
-func (w *watcher) dhcp(ip string) error { return w.set(true, ip, "dhcp") }
+type cached struct {
+	mac string
+	at  time.Time
+}
+
+// announce は mDNS を ip から受けたとき。mac のものなら「見えた」。
+// LAN のほかの機器もしょっちゅう送ってくるので、IP と MAC の組は 5 分覚えて近隣テーブルを何度も引かない。
+func (w *watcher) announce(ip string) error {
+	if w.connected && ip == w.ip {
+		w.lastSeen = w.now()
+		return nil
+	}
+	c, ok := w.cache[ip]
+	if !ok || w.now().Sub(c.at) >= 5*time.Minute {
+		c = cached{mac: w.macOf(ip), at: w.now()}
+		if w.cache == nil {
+			w.cache = map[string]cached{}
+		}
+		w.cache[ip] = c
+	}
+	if c.mac != w.opt.MAC {
+		return nil
+	}
+	return w.set(true, ip, "announce")
+}
 
 // tick はつながっているあいだだけ確かめる。
 func (w *watcher) tick() error {
@@ -152,7 +138,7 @@ func (w *watcher) tick() error {
 		return nil
 	}
 	if w.now().Sub(w.lastSeen) < w.opt.Interval {
-		return nil // DHCP で見たばかり
+		return nil // mDNS で見たばかり
 	}
 	r, err := w.check()
 	if err != nil {
@@ -175,11 +161,12 @@ func Watch(ctx context.Context, opt WatchOptions, emit func(Event) error) error 
 		return err
 	}
 	opt.MAC = mac
-	ch := make(chan string, 4)
-	if err := listenDHCP(ctx, mac, ch); err != nil {
+	ch := make(chan string, 64)
+	if err := listenMDNS(ctx, ch); err != nil {
 		return err
 	}
-	w := &watcher{opt: opt, now: time.Now, emit: emit, check: func() (CheckResult, error) { return Check(mac, 10*time.Second) }}
+	w := &watcher{opt: opt, now: time.Now, emit: emit, macOf: MACOf,
+		check: func() (CheckResult, error) { return Check(mac, 10*time.Second) }}
 	if err := w.start(); err != nil {
 		return err
 	}
@@ -190,7 +177,7 @@ func Watch(ctx context.Context, opt WatchOptions, emit func(Event) error) error 
 		case <-ctx.Done():
 			return nil
 		case ip := <-ch:
-			err = w.dhcp(ip)
+			err = w.announce(ip)
 		case <-t.C:
 			err = w.tick()
 		}

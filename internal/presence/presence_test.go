@@ -31,36 +31,9 @@ func TestHostsIn(t *testing.T) {
 	}
 }
 
-func dhcpPacket(mac string, msgType byte, reqIP net.IP) []byte {
-	b := make([]byte, 240)
-	b[0], b[1], b[2] = 1, 1, 6
-	hw, _ := net.ParseMAC(mac)
-	copy(b[28:], hw)
-	copy(b[236:], []byte{0x63, 0x82, 0x53, 0x63})
-	b = append(b, 53, 1, msgType)
-	if reqIP != nil {
-		b = append(b, 50, 4)
-		b = append(b, reqIP.To4()...)
-	}
-	return append(b, 255)
-}
-
-func TestParseDHCP(t *testing.T) {
-	mac, ip, ok := parseDHCP(dhcpPacket("AA:BB:CC:DD:EE:FF", 3, net.IPv4(192, 168, 0, 5)))
-	if !ok || mac != "aa:bb:cc:dd:ee:ff" || ip != "192.168.0.5" {
-		t.Fatal(mac, ip, ok)
-	}
-	if _, _, ok := parseDHCP(dhcpPacket("aa:bb:cc:dd:ee:ff", 5, nil)); ok { // ACK はサーバーから
-		t.Fatal("ACK を通した")
-	}
-	if _, _, ok := parseDHCP([]byte{1, 2, 3}); ok {
-		t.Fatal("短いものを通した")
-	}
-}
-
 func TestWatcher(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
-	present, calls := false, 0
+	present, calls, lookups := false, 0, 0
 	var events []Event
 	w := &watcher{
 		opt: WatchOptions{MAC: "aa:bb:cc:dd:ee:ff", Interval: time.Minute, AwayAfter: 10 * time.Minute},
@@ -68,6 +41,10 @@ func TestWatcher(t *testing.T) {
 		check: func() (CheckResult, error) {
 			calls++
 			return CheckResult{Present: present, IP: "192.168.0.5", Via: "mdns"}, nil
+		},
+		macOf: func(ip string) string {
+			lookups++
+			return map[string]string{"192.168.0.7": "aa:bb:cc:dd:ee:ff", "192.168.0.9": "11:22:33:44:55:66"}[ip]
 		},
 		emit: func(e Event) error { events = append(events, e); return nil },
 	}
@@ -84,13 +61,19 @@ func TestWatcher(t *testing.T) {
 	if calls != 1 {
 		t.Fatal(calls)
 	}
-	// DHCP ですぐつながる。同じ状態は出さない
-	w.dhcp("192.168.0.7")
-	w.dhcp("192.168.0.7")
-	if len(events) != 2 || last() != "connected/dhcp" || events[1].IP != "192.168.0.7" {
+	// ほかの機器の告知では変わらず、同じ IP の MAC は何度も引かない
+	w.announce("192.168.0.9")
+	w.announce("192.168.0.9")
+	if len(events) != 1 || lookups != 1 {
+		t.Fatal(events, lookups)
+	}
+	// iPhone の告知ですぐつながる。同じ状態は出さない
+	w.announce("192.168.0.7")
+	w.announce("192.168.0.7")
+	if len(events) != 2 || last() != "connected/announce" || events[1].IP != "192.168.0.7" {
 		t.Fatal(events)
 	}
-	// DHCP で見たばかりなら確かめない
+	// 告知で見たばかりなら確かめない
 	now = now.Add(30 * time.Second)
 	w.tick()
 	if calls != 1 {

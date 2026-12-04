@@ -162,12 +162,48 @@ func poke(conn *net.UDPConn, ip net.IP) {
 	conn.WriteToUDP(mdnsQuery, &net.UDPAddr{IP: ip, Port: 5353})
 }
 
+// MACOf は ip の MAC を近隣テーブルで引く。無ければ 1 つ送って ARP の解決を起こし、2 秒まで待つ。分からなければ ""。
+func MACOf(ip string) string {
+	find := func() (string, bool) {
+		ns, err := listNeigh()
+		if err != nil {
+			return "", true
+		}
+		for _, n := range ns {
+			if n.Dst == ip && n.LLAddr != "" && !n.is("FAILED", "INCOMPLETE") {
+				return n.LLAddr, true
+			}
+		}
+		return "", false
+	}
+	if mac, done := find(); done {
+		return mac
+	}
+	target := net.ParseIP(ip).To4()
+	if target == nil {
+		return ""
+	}
+	conn, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	poke(conn, target)
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		time.Sleep(200 * time.Millisecond)
+		if mac, done := find(); done {
+			return mac
+		}
+	}
+	return ""
+}
+
 type route struct {
 	Dev string `json:"dev"`
 }
 
-// subnetHosts は既定の経路のインターフェースのサブネット (自分を除く) を返す。広すぎるとき (/22 より広い) は断る。
-func subnetHosts() ([]net.IP, error) {
+// defaultInterface は既定の経路のインターフェース (Pi なら wlan0)。
+func defaultInterface() (*net.Interface, error) {
 	out, err := exec.Command("ip", "-j", "-4", "route", "show", "default").Output()
 	if err != nil {
 		return nil, fmt.Errorf("ip route: %w", err)
@@ -176,7 +212,12 @@ func subnetHosts() ([]net.IP, error) {
 	if err := json.Unmarshal(out, &rs); err != nil || len(rs) == 0 {
 		return nil, errors.New("既定の経路が見つからない")
 	}
-	ifi, err := net.InterfaceByName(rs[0].Dev)
+	return net.InterfaceByName(rs[0].Dev)
+}
+
+// subnetHosts は既定の経路のインターフェースのサブネット (自分を除く) を返す。広すぎるとき (/22 より広い) は断る。
+func subnetHosts() ([]net.IP, error) {
+	ifi, err := defaultInterface()
 	if err != nil {
 		return nil, err
 	}

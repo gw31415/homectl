@@ -124,13 +124,13 @@ homectl presence watch --mac aa:bb:cc:dd:ee:ff [--interval 60] [--away-after 600
 
 ```json
 {"mac":"aa:bb:cc:dd:ee:ff","state":"disconnected","via":"start","at":"2026-12-04T15:20:00+09:00"}
-{"mac":"aa:bb:cc:dd:ee:ff","state":"connected","ip":"192.168.0.5","via":"dhcp","at":"2026-12-04T18:31:12+09:00"}
+{"mac":"aa:bb:cc:dd:ee:ff","state":"connected","ip":"192.168.0.5","via":"announce","at":"2026-12-04T18:31:12+09:00"}
 {"mac":"aa:bb:cc:dd:ee:ff","state":"disconnected","ip":"192.168.0.5","via":"check","at":"2026-12-05T08:52:40+09:00"}
 ```
 
 - 始めたときに今の状態を 1 行、その後は変わったときだけ出す。
-- **つながった**: iPhone は Wi-Fi につなぐたびに DHCP の要求をブロードキャストで送る (中に MAC がある)。それを待ち受けるので、つないだ瞬間に分かる (`via: dhcp`)。UDP 67 を開くので root か CAP_NET_BIND_SERVICE が要る (`sudo setcap cap_net_bind_service=+ep /usr/local/bin/homectl`)。
-- **切れた**: Wi-Fi から外れたときは何も流れないので、つながっているあいだだけ `--interval` 秒ごとに確かめ、`--away-after` 秒見えなければ切れたとする (`via: check`)。ロック中の iPhone はたまに答えないので余裕を持たせる。切れているあいだは何も送らない。
+- **つながった**: iPhone は Wi-Fi につなぐと、すぐ mDNS (Bonjour) の告知を 224.0.0.251:5353 に何度も送る。それを待ち受け、送り元の IP の MAC を近隣テーブルで引いて一致すれば、つないだ瞬間に出す (`via: announce`)。DHCP は前のアドレスを使い回すときに送られない (実機で確かめた) ので使わない。特別な権限は要らない (avahi などとポートを分け合う)。
+- **切れた**: Wi-Fi から外れたときは何も流れないので、つながっているあいだだけ `--interval` 秒ごとに確かめ (そのあいだに届いた mDNS も見えたに数える)、`--away-after` 秒見えなければ切れたとする (`via: check`)。ロック中の iPhone はたまに答えないので余裕を持たせる。切れているあいだは何も送らない。
 - 確かめかた: その MAC アドレスの機器に UDP 5353 (mDNS) の問い合わせを送って Wi-Fi を起こし、mDNS の返事か ARP の応答 (`ip neigh`) を見る。IP は DHCP で変わるので見ない。近隣テーブルに無ければサブネット (/22 まで) の全員に 1 つずつ送って探す。
 - 標準入力がパイプかソケットなら、閉じたときに終わる (SSH 越しに動かしたとき、つないだ側が切れたら止まる)。
 

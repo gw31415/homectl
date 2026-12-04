@@ -49,7 +49,7 @@ const usage = `usage: homectl {ac,discover,light,hue,homekit,presence,version} .
   homekit              Apple の「ホーム」に出すブリッジとして常駐する
   presence watch --mac MAC [--interval 秒] [--away-after 秒]
                        その機器 (iPhone など) が LAN につながった / 切れたを、変わるたびに 1 行 JSON で出す。
-                       つながったのは DHCP を待ち受けて知る (UDP 67 を開く権限が要る)
+                       つながったのは mDNS の告知を待ち受けて知る
 `
 
 // usageError は引数の間違い (終了コード 2)。
