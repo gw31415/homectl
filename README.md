@@ -153,7 +153,7 @@ beacon advertise    # 広告を出し続ける (systemd で常駐させる)
 beacon show         # {"uuid","major","minor","power"}。iPhone に登録する値
 ```
 
-- BlueZ の D-Bus (`LEAdvertisingManager1`) に登録するだけなので root は要らない。つながらない広告 (broadcast) なので、Hue 電球への接続と並べて出せる。
+- BlueZ の D-Bus (`LEAdvertisingManager1`) に登録するだけなので root は要らない。広告は peripheral + Discoverable (broadcast では BlueZ が Flags を付けず、iOS が iBeacon と認めない)。GATT のサービスは出さない。Hue 電球への接続と並べて出せる。
 - 値は設定の `"beacon"`。UUID は最初に作って書き込む (iPhone に登録したら変えない)。major・minor は 1 から (0 は iOS で「どれでも」の意味になる)。
 - bluetoothd が止まる・広告を外されると終了コード 1 で終わる。systemd の `Restart=always` で起動し直す前提。
 - iOS の判定は入るのに数秒〜十数秒、出るのに 30 秒ほどかかる。電波は壁を通るので、境目は部屋の壁ちょうどにはならない。

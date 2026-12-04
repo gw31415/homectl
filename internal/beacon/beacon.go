@@ -120,8 +120,14 @@ func Advertise(ctx context.Context, s Settings, started func()) error {
 		return err
 	}
 	props, err := prop.Export(bus, advPath, prop.Map{advIface: {
-		// broadcast = つながらない広告 (ADV_NONCONN_IND)。iBeacon はこれ。Hue との接続と並べて出せる
-		"Type":             {Value: "broadcast"},
+		// broadcast にすると BlueZ は Flags (AD 0x01) を付けず、iOS が iBeacon と認めない (2026-12-04 実機で確認)。
+		// peripheral + Discoverable なら Flags 0x06 が付く。GATT のサービスは出さないので、つながれても何もできない
+		"Type":                {Value: "peripheral"},
+		"Discoverable":        {Value: true},
+		"DiscoverableTimeout": {Value: uint16(0)},
+		// 既定 (1.28 秒ほど) より短くして、iPhone が早く気づけるように
+		"MinInterval":      {Value: uint32(100)},
+		"MaxInterval":      {Value: uint32(200)},
 		"ManufacturerData": {Value: map[uint16]dbus.Variant{appleID: dbus.MakeVariant(Payload(s))}},
 		"Includes":         {Value: []string{}},
 	}})
