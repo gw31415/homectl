@@ -156,7 +156,7 @@ homectl printer discover                     # LAN の IPP プリンタ (mDNS)
 
 - 文書は標準入力で渡す (SSH 越しでも `ssh pi homectl printer print < doc.pdf` でよい)。32 MB まで。
 - 受け付けるのは PDF・PNG・JPEG・GIF・BMP・TIFF・SVG・HTML・テキスト (UTF-8)・EPUB など、[MuPDF](https://mupdf.com/) の開けるもの。`mutool` (Debian では `apt install mupdf-tools`) が要る。
-- PDF を受け付けないプリンタが多いので、`mutool` で 1 ページずつ A4 600dpi に描き、PWG ラスタにして送る。帯ごとに描くのでメモリは数 MB で済む (Pi Zero でも動く)。
+- PDF を受け付けないプリンタが多いので、`mutool` で 1 ページずつ A4 600dpi に描き、PWG ラスタにして送る。帯ごとに描くのでメモリは数 MB で済む (Pi Zero でも動く)。macOS の AirPrint も PDF を 600dpi のラスタ (image/urf) にして送っており、アンチエイリアスを切って描くことで、Mac から刷ったものと縁の 1 画素の差まで揃えてある。
 - 画像と SVG は用紙いっぱいに広げ、PDF は原寸 (A4 より大きければ縮める)。横長のページは 90 度回す。テキストと HTML は A4 に流し込む (日本語のフォントは MuPDF に入っている)。
 - 両面 (`--sides long|short`) の裏面の向きは、プリンタの `pwg-raster-document-sheet-back` が `rotated` のもの (Brother など) に合わせてある。
 - プリンタの場所は最初に mDNS で見つけて設定の `printer` に覚える。応答がなくなったら探し直し、UUID が同じものを選ぶ。

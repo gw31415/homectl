@@ -384,7 +384,9 @@ func render(ctx context.Context, w io.Writer, doc string, pages []pageBox, fit, 
 		if duplex && !tumble && i%2 == 1 {
 			rot += 180
 		}
-		args := []string{"draw", "-q", "-F", "pnm", "-c", cs, "-w", strconv.Itoa(A4.WidthPx), "-h", strconv.Itoa(A4.HeightPx),
+		// -A 0: アンチエイリアスを切る。macOS の AirPrint (cupsfilter → image/urf) も白黒 2 値の縁で描くので、
+		// これで Mac から刷ったときと画素の単位で揃う (縁の 1 画素の差だけ)。灰色の縁はレーザーで網点になり、文字がぼやける。
+		args := []string{"draw", "-q", "-A", "0", "-F", "pnm", "-c", cs, "-w", strconv.Itoa(A4.WidthPx), "-h", strconv.Itoa(A4.HeightPx),
 			"-R", strconv.Itoa(rot % 360), "-B", "64", "-o", "-"}
 		if !fit {
 			args = append(args, "-r", strconv.Itoa(dpi))
