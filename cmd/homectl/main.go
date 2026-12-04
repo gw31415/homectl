@@ -10,27 +10,33 @@
 //	homectl hue status|on|off|set [NAME] [--brightness 1-100] [--ct 153-500]
 //	homectl hue discover
 //	homectl homekit                                           # HomeKit ブリッジとして常駐
+//	homectl presence check --mac AA:BB:CC:DD:EE:FF [--timeout 10]  # その機器が LAN にいるか
+//	homectl presence serve --config /etc/homectl/presence.json     # 在宅判定の API (常駐)
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gw31415/homectl/internal/config"
 	"github.com/gw31415/homectl/internal/echonet"
 	"github.com/gw31415/homectl/internal/homekit"
 	"github.com/gw31415/homectl/internal/hue"
+	"github.com/gw31415/homectl/internal/presence"
 	"github.com/gw31415/homectl/internal/tuya"
 )
 
 var version = "dev"
 
-const usage = `usage: homectl {ac,discover,light,hue,homekit,version} ...
+const usage = `usage: homectl {ac,discover,light,hue,homekit,presence,version} ...
 
   ac {status,on,off,set} [--mode auto|cool|heat|dry|fan] [--temp 16-30] [--fan auto|1-8]
                        エアコン (ECHONET Lite)
@@ -40,6 +46,10 @@ const usage = `usage: homectl {ac,discover,light,hue,homekit,version} ...
   hue {status,on,off,set,discover} [NAME] [--brightness 1-100] [--ct 153-500]
                        Philips Hue (Bluetooth)。NAME を省くと設定にある電球すべて
   homekit              Apple の「ホーム」に出すブリッジとして常駐する
+  presence check --mac MAC [--timeout 秒]
+                       その MAC アドレスの機器 (iPhone など) が LAN で応答するか
+  presence serve [--config FILE]
+                       位置情報と Pi での確認から在宅を判定する API (VPS で常駐)
 `
 
 // usageError は引数の間違い (終了コード 2)。
@@ -170,6 +180,8 @@ func run(args []string) error {
 		return hueCmd(args[1:])
 	case "homekit":
 		return homekit.Serve()
+	case "presence":
+		return presenceCmd(args[1:])
 	case "version", "--version":
 		fmt.Println(version)
 		return nil
@@ -341,5 +353,46 @@ func hueCmd(args []string) error {
 		}
 		printJSON(st, false)
 	}
+	return nil
+}
+
+func presenceCmd(args []string) error {
+	o, err := parse(args, "mac", "timeout", "config")
+	if err != nil {
+		return err
+	}
+	act, err := action(o, "presence", "check", "serve")
+	if err != nil {
+		return err
+	}
+	if act == "serve" {
+		path := o.vals["config"]
+		if path == "" {
+			path = "/etc/homectl/presence.json"
+		}
+		cfg, err := presence.LoadConfig(path)
+		if err != nil {
+			return err
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return presence.NewServer(cfg).Run(ctx)
+	}
+	if o.vals["mac"] == "" {
+		return usageError("the following arguments are required: --mac")
+	}
+	timeout, err := o.intIn("timeout", 1, 60)
+	if err != nil {
+		return err
+	}
+	t := 10
+	if timeout != nil {
+		t = *timeout
+	}
+	r, err := presence.Check(o.vals["mac"], time.Duration(t)*time.Second)
+	if err != nil {
+		return err
+	}
+	printJSON(r, false)
 	return nil
 }

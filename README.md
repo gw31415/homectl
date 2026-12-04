@@ -20,6 +20,7 @@ flowchart LR
 | `homectl` | Go で書いた 1 つのバイナリ (依存なし、約 10 MB)。エアコン (ECHONET Lite)、Tuya の照明、Hue 電球 (BlueZ の D-Bus 経由で BLE) を操作する |
 | `homectl homekit` | HomeKit ブリッジとして常駐し、Apple の「ホーム」から家電を操作できるようにする ([brutella/hap](https://github.com/brutella/hap))。下の「Apple のホーム」 |
 | `tools/homectl-tuya-keys` | Tuya の照明の local_key を一度だけ取り出す (Python) |
+| `homectl presence` | iPhone などが家の LAN にいるかを確かめる (`check`)。位置情報と合わせて在宅を判定する API (`serve`)。下の「在宅の判定」 |
 
 エアコンの IP は最初に見つけたときに `~/.config/homectl/homectl.json` に覚え、応答がなくなったらマルチキャストで探し直す。
 
@@ -112,6 +113,94 @@ DP (データポイント) は Tuya の照明 (カテゴリ `dj`) の標準 (20 
 - 以前の Python (HAP-python) 版から入れ替えたときは、初回起動時に `~/.local/share/homectl/homekit.state` を読んで同じ鍵・同じ番号 (aid / iid) で引き継ぐので、ペアリングし直さなくてよい。古いファイルは消さない。
 - 任意の設定 (`~/.config/homectl/homectl.json`): `"homekit": {"name": "homectl", "port": 51826, "poll": {"aircon": 60, "light": 60, "hue": 600}}`
 - Pi の UDP 5353 (mDNS) と TCP 51826 が LAN から届くこと。
+
+## 在宅の判定 (位置情報 + Wi-Fi)
+
+iPhone の位置情報と、家の Wi-Fi にいるかどうかを合わせて在宅を判定し、API で返す。家電をどう動かすかは決めない (よく変えるので、API を読むか状態が変わったときのコマンドで各自書く)。iPhone 側のオートメーションもホームハブも使わない。
+
+```mermaid
+flowchart LR
+    I[iPhone<br/>OwnTracks] -->|位置 HTTP<br/>Tailscale| V["VPS<br/>homectl presence serve"]
+    V -->|半径の中にいるときだけ<br/>SSH| P["Pi<br/>homectl presence check"]
+    P -->|mDNS で起こして ARP| I
+    V -->|GET /presence<br/>on_change| U[家電を動かすスクリプトなど]
+```
+
+| 状態 | 意味 |
+|---|---|
+| `away` | 家の半径の外 |
+| `near` | 半径の中だが、家の Wi-Fi にはいない (帰る途中、家の前など) |
+| `home` | 家の Wi-Fi にいる |
+
+- 位置は [OwnTracks](https://owntracks.org/) (位置を送るだけのアプリ) が HTTP で VPS に送る。ロック中でも送られる。
+- 半径の中にいるあいだだけ、VPS が Pi に確かめさせる (`near` は 60 秒おき、30 分続いたら 300 秒おき。`home` は 300 秒おき)。外にいるあいだ Pi は何もしない。
+- Pi はその MAC アドレスの機器に UDP 5353 (mDNS) の問い合わせを送って Wi-Fi を起こし、mDNS の返事か ARP の応答で「いる」とする。IP は DHCP で変わるので見ない。近隣テーブルに無ければサブネット (/22 まで) の全員に 1 つずつ送って探す。常駐はしない。
+- ロック中の iPhone はたまに答えないので、`home` から `near` に戻すのは 10 分 (`away_after`) 見えなかったとき。半径の外の位置が届いたら、確かめずにすぐ `away`。
+- 位置がまだ一度も届いていないあいだは、半径の中として扱う (Wi-Fi だけで判定する)。
+
+### iPhone
+
+- 設定 > Wi-Fi > 家のネットワークの (i) で「プライベート Wi-Fi アドレス」を **固定** にする (ローテーションだと MAC が変わって見失う)。その下の「Wi-Fi アドレス」が設定に書く `mac`。固定でも本体の MAC は出ず、このネットワーク専用のアドレスになる。
+- OwnTracks: モードを HTTP、URL を `http://<VPS の tailnet 名>:8765/owntracks`、認証に `users` のユーザー名とパスワード。家の場所に半径つきの Region を作っておくと、入ったときにすぐ送る。
+- Tailscale の VPN を「オンデマンド接続」にしておく。つながっていないあいだの位置は OwnTracks が貯めておき、あとでまとめて送る (古い位置は捨てる)。
+
+### API
+
+どれも Basic 認証 (`users`)。
+
+```sh
+curl -u iphone:… http://<VPS>:8765/presence            # 今の状態
+curl -u iphone:… -X POST http://<VPS>:8765/presence/check   # 今すぐ Pi に確かめさせる
+```
+
+```json
+{"state": "home", "since": "…", "previous": "near",
+ "location": {"lat": 35.68, "lon": 139.76, "accuracy_m": 30, "distance_m": 56, "inside": true, "at": "…"},
+ "wifi": {"present": true, "ip": "192.168.0.5", "checked_at": "…", "last_seen": "…"}}
+```
+
+`on_change` のコマンドは状態が変わるたびに呼ばれ、標準入力に上の JSON、環境変数 `PRESENCE_STATE` と `PRESENCE_PREVIOUS` を受ける。例:
+
+```sh
+#!/bin/sh
+case "$PRESENCE_PREVIOUS>$PRESENCE_STATE" in
+  *">away") homectl ac off; homectl light off ;;
+  "away>near") homectl ac on --mode cool --temp 26 ;;
+esac
+```
+
+### 設定と起動
+
+`check` は Pi で (root でなくてよい。`ip` コマンドを使う):
+
+```sh
+homectl presence check --mac aa:bb:cc:dd:ee:ff     # {"mac":…,"present":true,"ip":…,"via":"mdns"}
+```
+
+`serve` は常に動いているホスト (VPS など) で。Pi に確かめさせるコマンドは `check` に書く。末尾に `--mac <MAC>` を付けて呼び、上の JSON を読む。Pi へ SSH する wrapper などを指す。
+
+```sh
+make vps       # dist/homectl-presence-linux-amd64 (arm64 なら make vps VPS_ARCH=arm64)
+homectl presence serve --config /etc/homectl/presence.json
+```
+
+```json
+{
+  "listen": "100.64.0.1:8765",
+  "home": {"lat": 35.6812, "lon": 139.7671, "radius_m": 300},
+  "mac": "aa:bb:cc:dd:ee:ff",
+  "users": {"iphone": "長いランダムな文字列"},
+  "check": ["/usr/local/bin/homectl", "presence", "check"],
+  "on_change": ["/etc/homectl/on-presence-change"],
+  "state_file": "/var/lib/homectl-presence/state.json",
+  "interval": {"near": 60, "near_slow": 300, "home": 300},
+  "away_after": 600
+}
+```
+
+- `listen` は tailnet のアドレスにして、インターネットには出さない。
+- `interval` 以下は省略できる (値は上のとおり)。`check` を省くと `homectl presence check`。
+- 設定ファイルには Basic 認証のパスワードが入るので、動かすユーザーだけが読めるようにする。
 
 ## 対応機器
 
