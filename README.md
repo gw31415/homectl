@@ -1,6 +1,6 @@
 # homectl
 
-Raspberry Pi などから LAN 内の家電を標準プロトコルで操作する CLI。いまはエアコン (ECHONET Lite) と Philips Hue の Bluetooth 電球 (ブリッジなし、BLE で直接) に対応。ニトリ「ネクト」など Smart Life (Tuya) の Wi-Fi 照明にも対応。赤外線もクラウド API も使わない。
+Raspberry Pi などから LAN 内の家電を標準プロトコルで操作する CLI。いまはエアコン (ECHONET Lite) と Philips Hue の Bluetooth 電球 (ブリッジなし、BLE で直接) に対応。ニトリ「ネクト」など Smart Life (Tuya) の Wi-Fi 照明と、LAN のプリンタ (IPP) にも対応。赤外線もクラウド API も使わない。
 
 ```mermaid
 flowchart LR
@@ -9,6 +9,7 @@ flowchart LR
     P -->|ECHONET Lite<br/>UDP 3610| A[エアコン]
     P -->|Bluetooth LE| H[Hue 電球]
     P -.->|Tuya ローカル<br/>TCP 6668| L["Wi-Fi 照明 (Tuya)"]
+    P -->|IPP<br/>TCP 631| R[プリンタ]
 ```
 
 このリポジトリにあるのは CLI だけ。どのユーザーで動かすか、systemd の unit、外 (AI など) からの呼び方は、使う側で決める。作者の Raspberry Pi での使い方は [gw31415/dotfiles の pi/](https://github.com/gw31415/dotfiles/tree/main/pi) にある。
@@ -21,6 +22,7 @@ flowchart LR
 | `homectl homekit` | HomeKit ブリッジとして常駐し、Apple の「ホーム」から家電を操作できるようにする ([brutella/hap](https://github.com/brutella/hap))。下の「Apple のホーム」 |
 | `tools/homectl-tuya-keys` | Tuya の照明の local_key を一度だけ取り出す (Python) |
 | `homectl presence watch` | iPhone などが LAN につながった / 切れたを JSONL で流す。下の「Wi-Fi の接続を見張る」 |
+| `homectl printer` | LAN のプリンタ (IPP Everywhere / AirPrint) で印刷し、状態とトナーの残りを見る。下の「プリンタ」 |
 
 エアコンの IP は最初に見つけたときに `~/.config/homectl/homectl.json` に覚え、応答がなくなったらマルチキャストで探し直す。
 
@@ -136,10 +138,35 @@ homectl presence watch --mac aa:bb:cc:dd:ee:ff [--interval 60] [--away-after 600
 
 iPhone では、設定 > Wi-Fi > 家のネットワークの (i) で「プライベート Wi-Fi アドレス」を **固定** にする (ローテーションだと MAC が変わって見失う)。その下の「Wi-Fi アドレス」を `--mac` に渡す。固定でも本体の MAC は出ず、このネットワーク専用のアドレスになる。
 
+## プリンタ (IPP)
+
+AirPrint / IPP Everywhere に対応したプリンタを、CUPS を使わずに IPP で直接使う。常駐はしない。
+
+```sh
+homectl printer status                       # 状態・トナー (%)・用紙
+homectl printer print < doc.pdf              # 印刷 (A4)。形式は中身から当てる
+homectl printer print --sides long --color mono --pages 1-3 --copies 2 --title 見積書 < doc.pdf
+echo 'こんにちは' | homectl printer print     # テキスト (UTF-8)
+homectl printer print --wait < doc.pdf       # 刷り終わるまで待つ (失敗なら終了コード 1)
+homectl printer print --dry-run < doc.pdf    # 送らずにページ数だけ
+homectl printer jobs [--all]                 # ジョブの一覧
+homectl printer job 12 / cancel 12
+homectl printer discover                     # LAN の IPP プリンタ (mDNS)
+```
+
+- 文書は標準入力で渡す (SSH 越しでも `ssh pi homectl printer print < doc.pdf` でよい)。32 MB まで。
+- 受け付けるのは PDF・PNG・JPEG・GIF・BMP・TIFF・SVG・HTML・テキスト (UTF-8)・EPUB など、[MuPDF](https://mupdf.com/) の開けるもの。`mutool` (Debian では `apt install mupdf-tools`) が要る。
+- PDF を受け付けないプリンタが多いので、`mutool` で 1 ページずつ A4 600dpi に描き、PWG ラスタにして送る。帯ごとに描くのでメモリは数 MB で済む (Pi Zero でも動く)。
+- 画像と SVG は用紙いっぱいに広げ、PDF は原寸 (A4 より大きければ縮める)。横長のページは 90 度回す。テキストと HTML は A4 に流し込む (日本語のフォントは MuPDF に入っている)。
+- 両面 (`--sides long|short`) の裏面の向きは、プリンタの `pwg-raster-document-sheet-back` が `rotated` のもの (Brother など) に合わせてある。
+- プリンタの場所は最初に mDNS で見つけて設定の `printer` に覚える。応答がなくなったら探し直し、UUID が同じものを選ぶ。
+- 確かめたのは Brother HL-L3230CDW だけ。
+
 ## 対応機器
 
 - エアコン: ECHONET Lite の家庭用エアコン (クラス 0x0130) なら動くはず。確かめたのは Panasonic エオリア (無線 LAN 内蔵) だけ。
 - 照明: Bluetooth 対応の Philips Hue。確かめたのは Hue white (LWA002) だけ。
+- プリンタ: PWG ラスタ (IPP Everywhere) を受け付けるもの。確かめたのは Brother HL-L3230CDW だけ。
 
 ## セットアップ
 

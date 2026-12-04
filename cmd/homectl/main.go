@@ -12,6 +12,9 @@
 //	homectl homekit                                           # HomeKit ブリッジとして常駐
 //	homectl presence watch --mac AA:BB:CC:DD:EE:FF [--interval 60] [--away-after 600]
 //	                                                          # LAN につながった / 切れたを JSONL で流す
+//	homectl printer status|jobs [--all]|job ID|cancel ID|discover
+//	homectl printer print [--type pdf|png|jpg|txt|html|...] [--pages 1-3,5] [--copies N]
+//	                      [--sides one|long|short] [--color color|mono] [--title T] [--wait] [--dry-run] < 文書
 package main
 
 import (
@@ -32,12 +35,13 @@ import (
 	"github.com/gw31415/homectl/internal/homekit"
 	"github.com/gw31415/homectl/internal/hue"
 	"github.com/gw31415/homectl/internal/presence"
+	"github.com/gw31415/homectl/internal/printer"
 	"github.com/gw31415/homectl/internal/tuya"
 )
 
 var version = "dev"
 
-const usage = `usage: homectl {ac,discover,light,hue,homekit,presence,version} ...
+const usage = `usage: homectl {ac,discover,light,hue,homekit,presence,printer,version} ...
 
   ac {status,on,off,set} [--mode auto|cool|heat|dry|fan] [--temp 16-30] [--fan auto|1-8]
                        エアコン (ECHONET Lite)
@@ -50,6 +54,16 @@ const usage = `usage: homectl {ac,discover,light,hue,homekit,presence,version} .
   presence watch --mac MAC [--interval 秒] [--away-after 秒]
                        その機器 (iPhone など) が LAN につながった / 切れたを、変わるたびに 1 行 JSON で出す。
                        つながったのは mDNS の告知を待ち受けて知る
+  printer status       プリンタ (IPP) の状態・トナーの残り・用紙
+  printer print [--type T] [--pages 1-3,5] [--copies N] [--sides one|long|short] [--color color|mono]
+                [--title T] [--wait] [--dry-run] < 文書
+                       標準入力の PDF・画像 (png/jpg/gif/bmp/tiff)・SVG・HTML・テキスト (UTF-8) を A4 で印刷する。
+                       形式は中身から当てる (--type で指定も)。横長のページは回して縦の用紙に。
+                       --wait は刷り終わるまで待つ。--dry-run は送らずにページ数だけ
+  printer jobs [--all] ジョブの一覧 (--all で終わったものも)
+  printer job ID       ジョブ 1 つの状態
+  printer cancel ID    ジョブを取り消す
+  printer discover     LAN の IPP プリンタを探す (mDNS)
 `
 
 // usageError は引数の間違い (終了コード 2)。
@@ -79,7 +93,12 @@ type opts struct {
 func parse(args []string, allowed ...string) (*opts, error) {
 	o := &opts{vals: map[string]string{}}
 	ok := map[string]bool{}
+	flag := map[string]bool{} // 値を取らないもの ("dry-run!" のように ! を付けて渡す)
 	for _, a := range allowed {
+		if strings.HasSuffix(a, "!") {
+			flag[strings.TrimSuffix(a, "!")] = true
+			continue
+		}
 		ok[a] = true
 	}
 	for i := 0; i < len(args); i++ {
@@ -93,6 +112,10 @@ func parse(args []string, allowed ...string) (*opts, error) {
 			continue
 		}
 		k, v, has := strings.Cut(a[2:], "=")
+		if flag[k] && !has {
+			o.vals[k] = "true"
+			continue
+		}
 		if !ok[k] {
 			return nil, usageError(fmt.Sprintf("unrecognized arguments: %s", a))
 		}
@@ -182,6 +205,8 @@ func run(args []string) error {
 		return homekit.Serve()
 	case "presence":
 		return presenceCmd(args[1:])
+	case "printer":
+		return printerCmd(args[1:])
 	case "version", "--version":
 		fmt.Println(version)
 		return nil
@@ -397,4 +422,138 @@ func presenceCmd(args []string) error {
 	}
 	enc := json.NewEncoder(os.Stdout)
 	return presence.Watch(ctx, opt, func(e presence.Event) error { return enc.Encode(e) })
+}
+
+func printerCmd(args []string) error {
+	o, err := parse(args, "type", "pages", "copies", "sides", "color", "title", "wait!", "dry-run!", "all!")
+	if err != nil {
+		return err
+	}
+	act, err := action(o, "printer", "status", "print", "jobs", "job", "cancel", "discover")
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	jobID := func() (int, error) {
+		if len(o.pos) != 2 {
+			return 0, usageError("the following arguments are required: job id")
+		}
+		id, err := strconv.Atoi(o.pos[1])
+		if err != nil || id < 1 {
+			return 0, usageError(fmt.Sprintf("job id: invalid: '%s'", o.pos[1]))
+		}
+		return id, nil
+	}
+	switch act {
+	case "discover":
+		found, err := printer.Discover(3 * time.Second)
+		if err != nil {
+			return err
+		}
+		printJSON(found, true)
+		return nil
+	case "status":
+		st, err := printer.GetStatus(ctx)
+		if err != nil {
+			return err
+		}
+		printJSON(st, false)
+		return nil
+	case "jobs":
+		p, _, err := printer.Open(ctx)
+		if err != nil {
+			return err
+		}
+		jobs, err := p.Jobs(ctx, o.vals["all"] != "", 10)
+		if err != nil {
+			return err
+		}
+		printJSON(jobs, false)
+		return nil
+	case "job", "cancel":
+		id, err := jobID()
+		if err != nil {
+			return err
+		}
+		p, _, err := printer.Open(ctx)
+		if err != nil {
+			return err
+		}
+		if act == "cancel" {
+			if err := p.Cancel(ctx, id); err != nil {
+				return err
+			}
+		}
+		j, err := p.Job(ctx, id)
+		if err != nil {
+			return err
+		}
+		printJSON(j, false)
+		return nil
+	}
+	// print
+	if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+		return usageError("印刷するもの (PDF・画像・テキストなど) を標準入力で渡す: homectl printer print < file.pdf")
+	}
+	typ, err := o.choice("type", printer.Formats...)
+	if err != nil {
+		return err
+	}
+	copies, err := o.intIn("copies", 1, 20)
+	if err != nil {
+		return err
+	}
+	sides, err := o.choice("sides", "one", "long", "short")
+	if err != nil {
+		return err
+	}
+	color, err := o.choice("color", "color", "mono")
+	if err != nil {
+		return err
+	}
+	opt := printer.Options{
+		Type: typ, Pages: o.vals["pages"], Sides: map[string]string{"": "", "one": "one-sided",
+			"long": "two-sided-long-edge", "short": "two-sided-short-edge"}[sides],
+		Mono: color == "mono", Title: o.vals["title"], DryRun: o.vals["dry-run"] != "",
+	}
+	if copies != nil {
+		opt.Copies = *copies
+	}
+	res, err := printer.Print(ctx, os.Stdin, opt)
+	if err != nil {
+		return err
+	}
+	if o.vals["wait"] == "" || res.DryRun || res.JobID == 0 {
+		printJSON(res, false)
+		return nil
+	}
+	p, _, err := printer.Open(ctx)
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(15 * time.Minute)
+	for {
+		j, err := p.Job(ctx, res.JobID)
+		if err == nil {
+			res.State = j.State
+			switch j.State {
+			case "completed", "canceled", "aborted":
+				printJSON(res, false)
+				if j.State != "completed" {
+					return fmt.Errorf("ジョブ %d は %s (%s)", res.JobID, j.State, strings.Join(j.Reasons, ", "))
+				}
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			printJSON(res, false)
+			return fmt.Errorf("15 分待っても終わらない (ジョブ %d は %s)", res.JobID, res.State)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(3 * time.Second):
+		}
+	}
 }
