@@ -6,13 +6,13 @@ package homekit
 
 import (
 	"context"
-	"errors"
-	"net/http"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"log"
 	"math"
 	"math/big"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
