@@ -6,6 +6,8 @@ package homekit
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"crypto/rand"
 	"fmt"
 	"log"
@@ -522,5 +524,8 @@ func Serve() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	log.Printf("%d 台を HomeKit に出す (port %d)", len(accs), opt.Port)
-	return srv.ListenAndServe(ctx)
+	if err := srv.ListenAndServe(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil // SIGTERM での停止は正常終了 (systemd が失敗扱いしないように)
 }
