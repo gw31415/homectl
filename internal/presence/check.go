@@ -1,5 +1,4 @@
-// Package presence は iPhone などが家の LAN にいるかを確かめる (Pi 側)。
-// 位置情報と組み合わせて在宅を判定するサーバー (VPS 側) は server.go。
+// Package presence は iPhone などが家の LAN にいるかを確かめる。見張りは watch.go。
 //
 // 確かめかた: ロック中の iPhone は Wi-Fi を眠らせていて ping に答えないことがある。
 // そこで UDP 5353 (mDNS) に問い合わせを送って起こし、カーネルの ARP (近隣テーブル) で

@@ -20,7 +20,7 @@ flowchart LR
 | `homectl` | Go で書いた 1 つのバイナリ (依存なし、約 10 MB)。エアコン (ECHONET Lite)、Tuya の照明、Hue 電球 (BlueZ の D-Bus 経由で BLE) を操作する |
 | `homectl homekit` | HomeKit ブリッジとして常駐し、Apple の「ホーム」から家電を操作できるようにする ([brutella/hap](https://github.com/brutella/hap))。下の「Apple のホーム」 |
 | `tools/homectl-tuya-keys` | Tuya の照明の local_key を一度だけ取り出す (Python) |
-| `homectl presence` | iPhone などが家の LAN にいるかを確かめる (`check`)。位置情報と合わせて在宅を判定する API (`serve`)。下の「在宅の判定」 |
+| `homectl presence watch` | iPhone などが LAN につながった / 切れたを JSONL で流す。下の「Wi-Fi の接続を見張る」 |
 
 エアコンの IP は最初に見つけたときに `~/.config/homectl/homectl.json` に覚え、応答がなくなったらマルチキャストで探し直す。
 
@@ -114,100 +114,27 @@ DP (データポイント) は Tuya の照明 (カテゴリ `dj`) の標準 (20 
 - 任意の設定 (`~/.config/homectl/homectl.json`): `"homekit": {"name": "homectl", "port": 51826, "poll": {"aircon": 60, "light": 60, "hue": 600}}`
 - Pi の UDP 5353 (mDNS) と TCP 51826 が LAN から届くこと。
 
-## 在宅の判定 (位置情報 + Wi-Fi)
+## Wi-Fi の接続を見張る (presence)
 
-iPhone の位置情報と、家の Wi-Fi にいるかどうかを合わせて在宅を判定し、API で返す。家電をどう動かすかは決めない (よく変えるので、API を読むか状態が変わったときのコマンドで各自書く)。iPhone 側のオートメーションもホームハブも使わない。
-
-```mermaid
-flowchart LR
-    I[iPhone<br/>OwnTracks] -->|位置 HTTP<br/>Tailscale| V["VPS<br/>homectl presence serve"]
-    P["Pi<br/>homectl presence watch / check"] -->|Wi-Fi につないだ瞬間<br/>SSH の標準出力| V
-    V -->|保険の確認<br/>SSH| P
-    I -.->|DHCP| P
-    V -->|GET /presence<br/>on_change| U[家電を動かすスクリプトなど]
-```
-
-| 状態 | 意味 |
-|---|---|
-| `away` | 家の半径の外 |
-| `near` | 半径の中だが、家の Wi-Fi にはいない (帰る途中、家の前など) |
-| `home` | 家の Wi-Fi にいる |
-
-基本はイベントで動く。
-
-- **帰宅**: iPhone は Wi-Fi につなぐたびに DHCP の要求をブロードキャストで送る (中に MAC がある)。Pi の `homectl presence watch` がこれを待ち受け、VPS がつないだままの SSH の標準出力で受けて、すぐ `home` にする。位置がまだ外でも `home`。
-- **外出**: Wi-Fi から外れたときは何も流れないので、位置で拾う。[OwnTracks](https://owntracks.org/) (位置を送るだけのアプリ) の Region を出た通知 (`transition` の `leave`) が届いたら、すぐ `away`。半径の外の位置が届いたときも `away`。
-- **保険の確認**: DHCP や Region の通知を取り逃したときのため、半径の中か `home` のあいだだけ、VPS が Pi に `homectl presence check` で確かめさせる (`near` は 300 秒おき、30 分続いたら 900 秒おき。`home` は 300 秒おき)。外にいるあいだ Pi には聞かない。
-- `check` はその MAC アドレスの機器に UDP 5353 (mDNS) の問い合わせを送って Wi-Fi を起こし、mDNS の返事か ARP の応答で「いる」とする。IP は DHCP で変わるので見ない。近隣テーブルに無ければサブネット (/22 まで) の全員に 1 つずつ送って探す。
-- ロック中の iPhone はたまに答えないので、`check` だけで `home` から `near` に戻すのは 10 分 (`away_after`) 見えなかったとき。
-- 位置がまだ一度も届いていないあいだは、半径の中として扱う (Wi-Fi だけで判定する)。
-
-### iPhone
-
-- 設定 > Wi-Fi > 家のネットワークの (i) で「プライベート Wi-Fi アドレス」を **固定** にする (ローテーションだと MAC が変わって見失う)。その下の「Wi-Fi アドレス」が設定に書く `mac`。固定でも本体の MAC は出ず、このネットワーク専用のアドレスになる。
-- OwnTracks: モードを HTTP、URL を `http://<VPS の tailnet 名>:8765/owntracks`、認証に `users` のユーザー名とパスワード。家の場所に半径つきの Region を `home` という名前で作る (設定の `region`)。出入りの通知はこの Region のものを使う。
-- Tailscale の VPN を「オンデマンド接続」にしておく。つながっていないあいだの位置は OwnTracks が貯めておき、あとでまとめて送る (古い位置は捨てる)。
-
-### API
-
-どれも Basic 認証 (`users`)。
+iPhone などが家の LAN につながった / 切れたを見張り、変わるたびに 1 行の JSON (JSONL) を標準出力に流す。常駐のサービスにはせず、動かしているあいだだけ流す。位置情報や在宅の判定、家電をどう動かすかは、これを読む側で決める。
 
 ```sh
-curl -u iphone:… http://<VPS>:8765/presence            # 今の状態
-curl -u iphone:… -X POST http://<VPS>:8765/presence/check   # 今すぐ Pi に確かめさせる
+homectl presence watch --mac aa:bb:cc:dd:ee:ff [--interval 60] [--away-after 600]
 ```
 
 ```json
-{"state": "home", "since": "…", "previous": "near",
- "location": {"lat": 35.68, "lon": 139.76, "accuracy_m": 30, "distance_m": 56, "inside": true, "at": "…"},
- "wifi": {"present": true, "ip": "192.168.0.5", "checked_at": "…", "last_seen": "…"}}
+{"mac":"aa:bb:cc:dd:ee:ff","state":"disconnected","via":"start","at":"2026-12-04T15:20:00+09:00"}
+{"mac":"aa:bb:cc:dd:ee:ff","state":"connected","ip":"192.168.0.5","via":"dhcp","at":"2026-12-04T18:31:12+09:00"}
+{"mac":"aa:bb:cc:dd:ee:ff","state":"disconnected","ip":"192.168.0.5","via":"check","at":"2026-12-05T08:52:40+09:00"}
 ```
 
-`on_change` のコマンドは状態が変わるたびに呼ばれ、標準入力に上の JSON、環境変数 `PRESENCE_STATE` と `PRESENCE_PREVIOUS` を受ける。例:
+- 始めたときに今の状態を 1 行、その後は変わったときだけ出す。
+- **つながった**: iPhone は Wi-Fi につなぐたびに DHCP の要求をブロードキャストで送る (中に MAC がある)。それを待ち受けるので、つないだ瞬間に分かる (`via: dhcp`)。UDP 67 を開くので root か CAP_NET_BIND_SERVICE が要る (`sudo setcap cap_net_bind_service=+ep /usr/local/bin/homectl`)。
+- **切れた**: Wi-Fi から外れたときは何も流れないので、つながっているあいだだけ `--interval` 秒ごとに確かめ、`--away-after` 秒見えなければ切れたとする (`via: check`)。ロック中の iPhone はたまに答えないので余裕を持たせる。切れているあいだは何も送らない。
+- 確かめかた: その MAC アドレスの機器に UDP 5353 (mDNS) の問い合わせを送って Wi-Fi を起こし、mDNS の返事か ARP の応答 (`ip neigh`) を見る。IP は DHCP で変わるので見ない。近隣テーブルに無ければサブネット (/22 まで) の全員に 1 つずつ送って探す。
+- 標準入力がパイプかソケットなら、閉じたときに終わる (SSH 越しに動かしたとき、つないだ側が切れたら止まる)。
 
-```sh
-#!/bin/sh
-case "$PRESENCE_PREVIOUS>$PRESENCE_STATE" in
-  *">away") homectl ac off; homectl light off ;;
-  "away>near") homectl ac on --mode cool --temp 26 ;;
-esac
-```
-
-### 設定と起動
-
-Pi で (`check` は root でなくてよい。`ip` コマンドを使う。`watch` は UDP 67 を開くので root か CAP_NET_BIND_SERVICE が要る。`sudo setcap cap_net_bind_service=+ep /usr/local/bin/homectl`):
-
-```sh
-homectl presence check --mac aa:bb:cc:dd:ee:ff     # {"mac":…,"present":true,"ip":…,"via":"mdns"}
-homectl presence watch --mac aa:bb:cc:dd:ee:ff     # つなぐたびに {"mac":…,"present":true,"ip":…,"via":"dhcp"}。30 秒ごとに空行
-```
-
-`serve` は常に動いているホスト (VPS など) で。`check` と `watch` には Pi で上のコマンドを動かすコマンド (Pi への SSH など) を書く。末尾に `--mac <MAC>` を付けて呼ぶ。`watch` は切れたらつなぎ直す。
-
-```sh
-make vps       # dist/homectl-presence-linux-amd64 (arm64 なら make vps VPS_ARCH=arm64)
-homectl presence serve --config /etc/homectl/presence.json
-```
-
-```json
-{
-  "listen": "100.64.0.1:8765",
-  "home": {"lat": 35.6812, "lon": 139.7671, "radius_m": 300},
-  "mac": "aa:bb:cc:dd:ee:ff",
-  "users": {"iphone": "長いランダムな文字列"},
-  "check": ["ssh", "agent@wakepi", "homectl", "presence", "check"],
-  "watch": ["ssh", "-o", "ServerAliveInterval=30", "agent@wakepi", "homectl", "presence", "watch"],
-  "region": "home",
-  "on_change": ["/etc/homectl/on-presence-change"],
-  "state_file": "/var/lib/homectl-presence/state.json",
-  "interval": {"near": 300, "near_slow": 900, "home": 300},
-  "away_after": 600
-}
-```
-
-- `listen` は tailnet のアドレスにして、インターネットには出さない。
-- `region`・`interval`・`away_after` は省略できる (値は上のとおり)。`check` を省くと `homectl presence check`、`watch` を省くと待ち受けない (保険の確認だけになる)。
-- 設定ファイルには Basic 認証のパスワードが入るので、動かすユーザーだけが読めるようにする。
+iPhone では、設定 > Wi-Fi > 家のネットワークの (i) で「プライベート Wi-Fi アドレス」を **固定** にする (ローテーションだと MAC が変わって見失う)。その下の「Wi-Fi アドレス」を `--mac` に渡す。固定でも本体の MAC は出ず、このネットワーク専用のアドレスになる。
 
 ## 対応機器
 

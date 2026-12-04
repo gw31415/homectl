@@ -10,9 +10,8 @@
 //	homectl hue status|on|off|set [NAME] [--brightness 1-100] [--ct 153-500]
 //	homectl hue discover
 //	homectl homekit                                           # HomeKit ブリッジとして常駐
-//	homectl presence check --mac AA:BB:CC:DD:EE:FF [--timeout 10]  # その機器が LAN にいるか
-//	homectl presence watch --mac AA:BB:CC:DD:EE:FF                  # Wi-Fi につないだ瞬間を知らせる (DHCP を待ち受ける)
-//	homectl presence serve --config /etc/homectl/presence.json     # 在宅判定の API (常駐)
+//	homectl presence watch --mac AA:BB:CC:DD:EE:FF [--interval 60] [--away-after 600]
+//	                                                          # LAN につながった / 切れたを JSONL で流す
 package main
 
 import (
@@ -20,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strconv"
@@ -47,12 +47,9 @@ const usage = `usage: homectl {ac,discover,light,hue,homekit,presence,version} .
   hue {status,on,off,set,discover} [NAME] [--brightness 1-100] [--ct 153-500]
                        Philips Hue (Bluetooth)。NAME を省くと設定にある電球すべて
   homekit              Apple の「ホーム」に出すブリッジとして常駐する
-  presence check --mac MAC [--timeout 秒]
-                       その MAC アドレスの機器 (iPhone など) が LAN で応答するか
-  presence watch --mac MAC
-                       その機器が Wi-Fi につなぐたびに 1 行 JSON を出す (DHCP を待ち受ける。UDP 67 を開く権限が要る)
-  presence serve [--config FILE]
-                       位置情報と Pi での確認から在宅を判定する API (VPS で常駐)
+  presence watch --mac MAC [--interval 秒] [--away-after 秒]
+                       その機器 (iPhone など) が LAN につながった / 切れたを、変わるたびに 1 行 JSON で出す。
+                       つながったのは DHCP を待ち受けて知る (UDP 67 を開く権限が要る)
 `
 
 // usageError は引数の間違い (終了コード 2)。
@@ -360,45 +357,44 @@ func hueCmd(args []string) error {
 }
 
 func presenceCmd(args []string) error {
-	o, err := parse(args, "mac", "timeout", "config")
+	o, err := parse(args, "mac", "interval", "away-after")
 	if err != nil {
 		return err
 	}
-	act, err := action(o, "presence", "check", "watch", "serve")
-	if err != nil {
+	if _, err := action(o, "presence", "watch"); err != nil {
 		return err
-	}
-	if act == "serve" {
-		path := o.vals["config"]
-		if path == "" {
-			path = "/etc/homectl/presence.json"
-		}
-		cfg, err := presence.LoadConfig(path)
-		if err != nil {
-			return err
-		}
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		return presence.NewServer(cfg).Run(ctx)
 	}
 	if o.vals["mac"] == "" {
 		return usageError("the following arguments are required: --mac")
 	}
-	if act == "watch" {
-		return presence.Watch(o.vals["mac"], os.Stdout, 30*time.Second)
-	}
-	timeout, err := o.intIn("timeout", 1, 60)
+	interval, err := o.intIn("interval", 5, 3600)
 	if err != nil {
 		return err
 	}
-	t := 10
-	if timeout != nil {
-		t = *timeout
-	}
-	r, err := presence.Check(o.vals["mac"], time.Duration(t)*time.Second)
+	away, err := o.intIn("away-after", 10, 86400)
 	if err != nil {
 		return err
 	}
-	printJSON(r, false)
-	return nil
+	opt := presence.WatchOptions{MAC: o.vals["mac"], Interval: 60 * time.Second, AwayAfter: 600 * time.Second}
+	if interval != nil {
+		opt.Interval = time.Duration(*interval) * time.Second
+	}
+	if away != nil {
+		opt.AwayAfter = time.Duration(*away) * time.Second
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// SSH 越しに動かしたとき、つないだ側が切れたら止まるように、標準入力 (パイプかソケット) が閉じたら終わる。
+	// /dev/null や端末のときは見ない。
+	if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&(os.ModeNamedPipe|os.ModeSocket) != 0 {
+		ctx2, cancel := context.WithCancel(ctx)
+		defer cancel()
+		ctx = ctx2
+		go func() {
+			io.Copy(io.Discard, os.Stdin)
+			cancel()
+		}()
+	}
+	enc := json.NewEncoder(os.Stdout)
+	return presence.Watch(ctx, opt, func(e presence.Event) error { return enc.Encode(e) })
 }

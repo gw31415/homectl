@@ -1,19 +1,41 @@
 package presence
 
-// Watch は LAN に流れる DHCP の要求を待ち受け、mac の機器が Wi-Fi につないだ瞬間を知らせる (Pi 側)。
+// Watch は mac の機器 (iPhone など) が LAN につながった / 切れたを見張り、変わるたびに Event を出す。
 //
-// iPhone は Wi-Fi につなぐたびに DHCP の DISCOVER / REQUEST をブロードキャストで送る。中に MAC (chaddr) がある。
-// 待ち受けるだけなので Pi の負担はほとんどない。Wi-Fi から外れたときは何も流れないので、外出は位置 (VPS 側) で拾う。
-// UDP 67 を開くので root か CAP_NET_BIND_SERVICE が要る。
+//   - つながった: iPhone は Wi-Fi につなぐたびに DHCP の DISCOVER / REQUEST をブロードキャストで送る (中に MAC がある)。
+//     それを UDP 67 で待ち受けるので、つないだ瞬間に分かる。root か CAP_NET_BIND_SERVICE が要る。
+//   - 切れた: Wi-Fi から外れたときは何も流れないので、つながっているあいだだけ Interval ごとに Check で確かめ、
+//     AwayAfter のあいだ一度も見えなければ切れたとする (ロック中の iPhone はたまに答えないので余裕を持たせる)。
+//     切れているあいだは何も送らない (待ち受けるだけ)。
 
 import (
+	"context"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net"
+	"os"
 	"time"
 )
+
+const (
+	Connected    = "connected"
+	Disconnected = "disconnected"
+)
+
+// Event は状態が変わったとき (と始めたときの 1 回) に出す。
+type Event struct {
+	MAC   string    `json:"mac"`
+	State string    `json:"state"`
+	IP    string    `json:"ip,omitempty"`
+	Via   string    `json:"via"` // dhcp | neigh | mdns | sweep (つながった) / check (切れた) / start
+	At    time.Time `json:"at"`
+}
+
+type WatchOptions struct {
+	MAC       string
+	Interval  time.Duration // つながっているあいだに確かめる間隔
+	AwayAfter time.Duration // これだけ見えなければ切れたとする
+}
 
 // DHCP の要求から MAC と (分かれば) IP を取り出す。BOOTREQUEST の DISCOVER / REQUEST / INFORM 以外は ok=false。
 func parseDHCP(b []byte) (mac string, ip string, ok bool) {
@@ -57,49 +79,123 @@ func parseDHCP(b []byte) (mac string, ip string, ok bool) {
 	return "", "", false
 }
 
-// Watch は mac の DHCP の要求を見るたびに CheckResult を 1 行の JSON で w に書く。同じ機器は 30 秒に 1 回まで。
-// 何も来なくても heartbeat ごとに空行を書き、つないでいる側 (SSH) が切れたら書けなくなって終わる。
-func Watch(mac string, w io.Writer, heartbeat time.Duration) error {
-	mac, err := NormalizeMAC(mac)
-	if err != nil {
-		return err
-	}
+// listenDHCP は mac の DHCP の要求を見るたびに IP を ch に送る。
+func listenDHCP(ctx context.Context, mac string, ch chan<- string) error {
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 67})
 	if err != nil {
 		return fmt.Errorf("UDP 67 を開けない (root か CAP_NET_BIND_SERVICE が要る): %w", err)
 	}
-	defer conn.Close()
-	enc := json.NewEncoder(w)
-	buf := make([]byte, 1500)
-	var last time.Time
-	lastWrite := time.Now()
-	for {
-		conn.SetReadDeadline(time.Now().Add(heartbeat))
-		n, _, err := conn.ReadFromUDP(buf)
-		if ne, ok := err.(net.Error); ok && ne.Timeout() {
-			if _, err := io.WriteString(w, "\n"); err != nil {
-				return nil
+	go func() {
+		<-ctx.Done()
+		conn.Close()
+	}()
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, _, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return
 			}
-			lastWrite = time.Now()
-			continue
+			if m, ip, ok := parseDHCP(buf[:n]); ok && m == mac {
+				select {
+				case ch <- ip:
+				default:
+				}
+			}
+		}
+	}()
+	return nil
+}
+
+type watcher struct {
+	opt   WatchOptions
+	now   func() time.Time
+	check func() (CheckResult, error)
+	emit  func(Event) error
+
+	connected bool
+	ip        string
+	lastSeen  time.Time
+}
+
+func (w *watcher) set(connected bool, ip, via string) error {
+	if ip != "" {
+		w.ip = ip
+	}
+	if connected {
+		w.lastSeen = w.now()
+	}
+	if connected == w.connected && via != "start" {
+		return nil
+	}
+	w.connected = connected
+	st := Disconnected
+	if connected {
+		st = Connected
+	}
+	return w.emit(Event{MAC: w.opt.MAC, State: st, IP: w.ip, Via: via, At: w.now()})
+}
+
+func (w *watcher) start() error {
+	r, err := w.check()
+	if err != nil {
+		return err
+	}
+	return w.set(r.Present, r.IP, "start")
+}
+
+func (w *watcher) dhcp(ip string) error { return w.set(true, ip, "dhcp") }
+
+// tick はつながっているあいだだけ確かめる。
+func (w *watcher) tick() error {
+	if !w.connected {
+		return nil
+	}
+	if w.now().Sub(w.lastSeen) < w.opt.Interval {
+		return nil // DHCP で見たばかり
+	}
+	r, err := w.check()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "homectl: presence: %v\n", err) // 一度の失敗では止めない
+		return nil
+	}
+	if r.Present {
+		return w.set(true, r.IP, r.Via)
+	}
+	if w.now().Sub(w.lastSeen) >= w.opt.AwayAfter {
+		return w.set(false, "", "check")
+	}
+	return nil
+}
+
+// Watch は ctx が終わるか emit が失敗するまで動く。始めたときの状態を 1 回、その後は変わったときだけ emit する。
+func Watch(ctx context.Context, opt WatchOptions, emit func(Event) error) error {
+	mac, err := NormalizeMAC(opt.MAC)
+	if err != nil {
+		return err
+	}
+	opt.MAC = mac
+	ch := make(chan string, 4)
+	if err := listenDHCP(ctx, mac, ch); err != nil {
+		return err
+	}
+	w := &watcher{opt: opt, now: time.Now, emit: emit, check: func() (CheckResult, error) { return Check(mac, 10*time.Second) }}
+	if err := w.start(); err != nil {
+		return err
+	}
+	t := time.NewTicker(opt.Interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case ip := <-ch:
+			err = w.dhcp(ip)
+		case <-t.C:
+			err = w.tick()
 		}
 		if err != nil {
 			return err
 		}
-		m, ip, ok := parseDHCP(buf[:n])
-		if !ok || m != mac || time.Since(last) < 30*time.Second {
-			if time.Since(lastWrite) >= heartbeat {
-				if _, err := io.WriteString(w, "\n"); err != nil {
-					return nil
-				}
-				lastWrite = time.Now()
-			}
-			continue
-		}
-		last = time.Now()
-		if err := enc.Encode(CheckResult{MAC: mac, Present: true, IP: ip, Via: "dhcp"}); err != nil {
-			return nil
-		}
-		lastWrite = time.Now()
 	}
 }
