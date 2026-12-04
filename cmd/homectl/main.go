@@ -10,9 +10,6 @@
 //	homectl hue status|on|off|set [NAME] [--brightness 1-100] [--ct 153-500]
 //	homectl hue discover
 //	homectl homekit                                           # HomeKit ブリッジとして常駐
-//
-// homectl-ssh という名前で呼ぶと (シンボリックリンク)、authorized_keys の command= の入口として
-// SSH_ORIGINAL_COMMAND の ac / hue / light / discover だけを通す。
 package main
 
 import (
@@ -20,7 +17,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -52,13 +48,7 @@ type usageError string
 func (e usageError) Error() string { return string(e) }
 
 func main() {
-	var err error
-	if filepath.Base(os.Args[0]) == "homectl-ssh" {
-		err = sshEntry()
-	} else {
-		err = run(os.Args[1:])
-	}
-	if err != nil {
+	if err := run(os.Args[1:]); err != nil {
 		var ue usageError
 		if errors.As(err, &ue) {
 			fmt.Fprint(os.Stderr, usage)
@@ -68,75 +58,6 @@ func main() {
 		fmt.Fprintf(os.Stderr, "homectl: %v\n", err)
 		os.Exit(1)
 	}
-}
-
-// sshEntry は authorized_keys の command= から呼ぶ。SSH_ORIGINAL_COMMAND は homectl の引数にだけ使い、シェルは通さない。
-func sshEntry() error {
-	args, err := shlexSplit(os.Getenv("SSH_ORIGINAL_COMMAND"))
-	if err != nil {
-		return err
-	}
-	if len(args) > 0 && args[0] == "homectl" {
-		args = args[1:]
-	}
-	if len(args) == 0 || !map[string]bool{"ac": true, "hue": true, "light": true, "discover": true}[args[0]] {
-		fmt.Fprintln(os.Stderr, "homectl-ssh: 使えるのは homectl ac ... / hue ... / light ... / discover だけ")
-		os.Exit(1)
-	}
-	return run(args)
-}
-
-// shlexSplit は Python の shlex.split (POSIX モード) と同じように分ける。
-func shlexSplit(s string) ([]string, error) {
-	var out []string
-	var cur strings.Builder
-	inWord := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c == '\\':
-			i++
-			if i < len(s) {
-				cur.WriteByte(s[i])
-			}
-			inWord = true
-		case c == '\'':
-			j := strings.IndexByte(s[i+1:], '\'')
-			if j < 0 {
-				return nil, errors.New("引用符が閉じていない")
-			}
-			cur.WriteString(s[i+1 : i+1+j])
-			i += j + 1
-			inWord = true
-		case c == '"':
-			i++
-			for ; i < len(s) && s[i] != '"'; i++ {
-				if s[i] == '\\' && i+1 < len(s) && strings.IndexByte("\\\"$`\n", s[i+1]) >= 0 {
-					i++
-				}
-				cur.WriteByte(s[i])
-			}
-			if i >= len(s) {
-				return nil, errors.New("引用符が閉じていない")
-			}
-			inWord = true
-		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
-			if inWord {
-				out = append(out, cur.String())
-				cur.Reset()
-				inWord = false
-			}
-		case c == '#' && !inWord:
-			i = len(s)
-		default:
-			cur.WriteByte(c)
-			inWord = true
-		}
-	}
-	if inWord {
-		out = append(out, cur.String())
-	}
-	return out, nil
 }
 
 // opts は argparse のように、位置引数とオプション (--key value / --key=value) を順不同で受ける。

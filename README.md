@@ -1,26 +1,25 @@
 # homectl
 
-Raspberry Pi から LAN 内の家電を標準プロトコルで操作し、Claude から呼べるようにする。いまはエアコン (ECHONET Lite) と Philips Hue の Bluetooth 電球 (ブリッジなし、BLE で直接) に対応。ニトリ「ネクト」など Smart Life (Tuya) の Wi-Fi 照明にも対応。赤外線もクラウド API も使わない。
+Raspberry Pi などから LAN 内の家電を標準プロトコルで操作する CLI。いまはエアコン (ECHONET Lite) と Philips Hue の Bluetooth 電球 (ブリッジなし、BLE で直接) に対応。ニトリ「ネクト」など Smart Life (Tuya) の Wi-Fi 照明にも対応。赤外線もクラウド API も使わない。
 
 ```mermaid
 flowchart LR
-    C[Claude.ai] -->|dev-session-mcp| V[VPS<br/>homectl]
+    U[シェル / ほかのプログラム] --> P[homectl]
     I[iPhone<br/>ホームアプリ・Siri] -->|HomeKit<br/>LAN| P
-    V -->|SSH / Tailscale<br/>homectl 専用の鍵| P[Raspberry Pi<br/>homectl-ssh → homectl]
     P -->|ECHONET Lite<br/>UDP 3610| A[エアコン]
     P -->|Bluetooth LE| H[Hue 電球]
     P -.->|Tuya ローカル<br/>TCP 6668| L["Wi-Fi 照明 (Tuya)"]
 ```
 
+このリポジトリにあるのは CLI だけ。どのユーザーで動かすか、systemd の unit、外 (AI など) からの呼び方は、使う側で決める。作者の Raspberry Pi での使い方は [gw31415/dotfiles の pi/](https://github.com/gw31415/dotfiles/tree/main/pi) にある。
+
 ## しくみ
 
 | 部分 | やること |
 |---|---|
-| Pi `homectl` | Go で書いた 1 つのバイナリ (依存なし、約 10 MB)。エアコン (ECHONET Lite)、Tuya の照明、Hue 電球 (BlueZ の D-Bus 経由で BLE) を操作する |
-| Pi `homectl homekit` | HomeKit ブリッジとして常駐し、Apple の「ホーム」から家電を操作できるようにする ([brutella/hap](https://github.com/brutella/hap))。下の「Apple のホーム」 |
-| Pi `homectl-ssh` | `homectl` へのシンボリックリンク。この名前で呼ぶと `authorized_keys` の `command=` の入口になり、`homectl ac …` / `hue …` / `light …` / `discover` だけを通す。シェルは通さない |
-| VPS `homectl` | Pi に SSH して引数を渡すだけ |
-| スキル `homectl` | Claude にエアコンと照明の確認・操作のしかたを教える |
+| `homectl` | Go で書いた 1 つのバイナリ (依存なし、約 10 MB)。エアコン (ECHONET Lite)、Tuya の照明、Hue 電球 (BlueZ の D-Bus 経由で BLE) を操作する |
+| `homectl homekit` | HomeKit ブリッジとして常駐し、Apple の「ホーム」から家電を操作できるようにする ([brutella/hap](https://github.com/brutella/hap))。下の「Apple のホーム」 |
+| `tools/homectl-tuya-keys` | Tuya の照明の local_key を一度だけ取り出す (Python) |
 
 エアコンの IP は最初に見つけたときに `~/.config/homectl/homectl.json` に覚え、応答がなくなったらマルチキャストで探し直す。
 
@@ -68,10 +67,10 @@ homectl light off
 
 - プロトコル 3.3 / 3.4 に対応。3.5 は未対応。暗号 (AES) も標準ライブラリだけで書いてある。
 - 操作には機器の **device id** と **local_key** が要る。local_key は Tuya のクラウドにしかないので、一度だけ取り出す。アプリで機器を登録し直すと local_key は変わる。
-  - `vps/homectl-tuya-keys` (VPS や PC で。`pip install tuya-device-sharing-sdk cryptography` が要る): Home Assistant の Tuya 連携と同じ QR ログインを使う。Smart Life アプリの「ユーザーコード」を渡し、出てきた QR をアプリで読むと、照明の id と local_key をファイルに書く (表示はしない)。
+  - `tools/homectl-tuya-keys` (PC などで。`pip install tuya-device-sharing-sdk cryptography` が要る): Home Assistant の Tuya 連携と同じ QR ログインを使う。Smart Life アプリの「ユーザーコード」を渡し、出てきた QR をアプリで読むと、照明の id と local_key をファイルに書く (表示はしない)。
     ```sh
     homectl-tuya-keys <ユーザーコード> --out light.json
-    homectl light configure < light.json     # Pi で。VPS からなら: homectl light configure < light.json
+    homectl light configure < light.json     # Pi で
     rm light.json
     ```
   - または [tinytuya](https://github.com/jasonacox/tinytuya) の `python -m tinytuya wizard` (Tuya IoT Platform の開発者アカウントが要る)。
@@ -102,17 +101,10 @@ DP (データポイント) は Tuya の照明 (カテゴリ `dj`) の標準 (20 
 
 - 設定にある家電だけを出す (エアコンは LAN で見つかったときだけ)。
 - ホームからの操作はすぐ受け付けて、裏で順に送る。スライダーで続けて動かしたときは最後の値だけ送る。Hue は 1 回数秒かかる。
-- ホーム以外 (CLI・VPS・メーカーのアプリ) での変更は、定期的に読んで映す。既定はエアコンと照明 60 秒、Hue 600 秒 (Bluetooth をつなぐあいだスマホの Hue アプリが使えなくなるので長め)。
+- ホーム以外 (CLI・メーカーのアプリ) での変更は、定期的に読んで映す。既定はエアコンと照明 60 秒、Hue 600 秒 (Bluetooth をつなぐあいだスマホの Hue アプリが使えなくなるので長め)。
 - ECHONET Lite のポートや Hue の接続は CLI と取り合わないようにしてある。
 
-入れかた (`homectl` を `/usr/local/bin` に入れたあと。下の「セットアップ」):
-
-```sh
-sudo install -m644 pi/homectl-homekit@.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now homectl-homekit@$USER
-journalctl -u homectl-homekit@$USER | grep コード     # ペアリングのコード (xxx-xx-xxx)
-```
+`homectl homekit` を systemd などで常駐させ (設定を持つユーザーで動かす)、ペアリングのコード (xxx-xx-xxx) をログから拾う。
 
 ホームアプリの「+」→「アクセサリを追加」→「その他のオプション」で「homectl」を選び、上のコードを入れる。
 
@@ -128,7 +120,6 @@ journalctl -u homectl-homekit@$USER | grep コード     # ペアリングのコ
 
 ## セットアップ
 
-### 1. Pi
 
 Pi とエアコンが同じ LAN にいること。UDP 3610 (マルチキャスト 224.0.23.0) が通ること。
 
@@ -143,7 +134,6 @@ Pi で:
 
 ```sh
 sudo install -m755 /tmp/homectl /usr/local/bin/homectl
-sudo ln -sf homectl /usr/local/bin/homectl-ssh
 homectl discover      # エアコン (0130xx) が出れば OK
 homectl ac status
 ```
@@ -163,30 +153,6 @@ homectl hue discover
 {"hue": {"lights": {"desk": "XX:XX:XX:XX:XX:XX"}}}
 ```
 
-### 2. VPS
-
-```sh
-ssh-keygen -t ed25519 -N "" -C homectl@vps -f ~/.ssh/homectl_ed25519
-ssh-keyscan -t ed25519 <Pi の tailnet 名> > ~/.ssh/known_hosts.homectl
-sudo install -m755 vps/homectl /usr/local/bin/
-sudo install -D -m644 vps/homectl-vps.conf.example /etc/homectl/homectl-vps.conf   # Pi の名前・ユーザー・鍵
-```
-
-Pi の `~/.ssh/authorized_keys` に:
-
-```
-restrict,command="/usr/local/bin/homectl-ssh" ssh-ed25519 AAAA... homectl@vps
-```
-
-dev-session-mcp からは **host-network** プロファイルで `homectl` を実行する。
-
-### 3. Claude から使う (任意)
-
-このリポジトリは Claude のプラグインのマーケットプレイスになっている。スキル `homectl` が入る。
-
-- **Claude.ai**: Customize > Plugins > Add > Add marketplace に `gw31415/homectl` を入れて、`homectl` を入れる。
-- **Claude Code だけ**: `/plugin marketplace add gw31415/homectl` → `/plugin install homectl@homectl`
-
 ## 設定
 
-環境ごとの値 (ホスト名・ユーザー・鍵の場所・機器の IP・Hue 電球のアドレス・Tuya 照明の local_key) はコードに書かず、VPS の `/etc/homectl/homectl-vps.conf` と Pi の `~/.config/homectl/homectl.json` に置く。
+環境ごとの値 (機器の IP・Hue 電球のアドレス・Tuya 照明の local_key) はコードに書かず、`~/.config/homectl/homectl.json` に置く。
