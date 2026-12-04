@@ -25,6 +25,7 @@ flowchart LR
 | `homekit` | HomeKit ブリッジとして常駐し、Apple の「ホーム」から家電を操作できるようにする ([brutella/hap](https://github.com/brutella/hap))。下の「Apple のホーム」 |
 | `tools/homectl-tuya-keys` | Tuya の照明の local_key を一度だけ取り出す (Python) |
 | `presence` | iPhone などが LAN につながった / 切れたを JSONL で流す。下の「Wi-Fi の接続を見張る」 |
+| `beacon` | Pi を iBeacon にする。iPhone が部屋に入った / 出たを iPhone 側で判定する。下の「部屋の出入り (iBeacon)」 |
 | `printer` | LAN のプリンタ (IPP Everywhere / AirPrint) で印刷し、状態とトナーの残りを見る。下の「プリンタ」 |
 
 どれも Go で書いた依存なしの 1 バイナリ (`cmd/` の下に 1 つずつ。共通の部分は `internal/`)。MuPDF を静的リンクするのは印刷込みの `printer` だけ。設定はどれも同じ `~/.config/homectl/homectl.json` を読む。
@@ -142,6 +143,20 @@ presence watch --mac aa:bb:cc:dd:ee:ff [--interval 60] [--away-after 600]
 - 標準入力がパイプかソケットなら、閉じたときに終わる (SSH 越しに動かしたとき、つないだ側が切れたら止まる)。
 
 iPhone では、設定 > Wi-Fi > 家のネットワークの (i) で「プライベート Wi-Fi アドレス」を **固定** にする (ローテーションだと MAC が変わって見失う)。その下の「Wi-Fi アドレス」を `--mac` に渡す。固定でも本体の MAC は出ず、このネットワーク専用のアドレスになる。
+
+## 部屋の出入り (iBeacon)
+
+Pi 内蔵の Bluetooth から iBeacon の広告を出す。機器は増やさない。入った / 出たを判定するのは iPhone (iOS のビーコン領域の監視) で、OwnTracks などに UUID・major・minor を登録して使う。
+
+```sh
+beacon advertise    # 広告を出し続ける (systemd で常駐させる)
+beacon show         # {"uuid","major","minor","power"}。iPhone に登録する値
+```
+
+- BlueZ の D-Bus (`LEAdvertisingManager1`) に登録するだけなので root は要らない。つながらない広告 (broadcast) なので、Hue 電球への接続と並べて出せる。
+- 値は設定の `"beacon"`。UUID は最初に作って書き込む (iPhone に登録したら変えない)。major・minor は 1 から (0 は iOS で「どれでも」の意味になる)。
+- bluetoothd が止まる・広告を外されると終了コード 1 で終わる。systemd の `Restart=always` で起動し直す前提。
+- iOS の判定は入るのに数秒〜十数秒、出るのに 30 秒ほどかかる。電波は壁を通るので、境目は部屋の壁ちょうどにはならない。
 
 ## プリンタ (IPP)
 
