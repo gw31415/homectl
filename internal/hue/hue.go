@@ -47,7 +47,7 @@ func Lock() (func(), error) {
 	return func() { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
 }
 
-// State は homectl hue status の 1 行と同じ形。
+// State は homectl-hue status の 1 行と同じ形。
 type State struct {
 	Name       string  `json:"name"`
 	Address    string  `json:"address"`

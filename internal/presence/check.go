@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// CheckResult は 1 回確かめた結果。Pi の `homectl presence check` が JSON で出す。
+// CheckResult は 1 回確かめた結果。Pi の `homectl-presence check` が JSON で出す。
 type CheckResult struct {
 	MAC     string `json:"mac"`
 	Present bool   `json:"present"`

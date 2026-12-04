@@ -1,15 +1,16 @@
 # homectl
 
-Raspberry Pi などから LAN 内の家電を標準プロトコルで操作する CLI。いまはエアコン (ECHONET Lite) と Philips Hue の Bluetooth 電球 (ブリッジなし、BLE で直接) に対応。ニトリ「ネクト」など Smart Life (Tuya) の Wi-Fi 照明と、LAN のプリンタ (IPP) にも対応。赤外線もクラウド API も使わない。
+Raspberry Pi などから LAN 内の家電を標準プロトコルで操作する CLI 群。家電ごとに別の CLI (`homectl-ac`・`homectl-hue` など) になっていて、要るものだけを入れればよい。いまはエアコン (ECHONET Lite) と Philips Hue の Bluetooth 電球 (ブリッジなし、BLE で直接) に対応。ニトリ「ネクト」など Smart Life (Tuya) の Wi-Fi 照明と、LAN のプリンタ (IPP) にも対応。赤外線もクラウド API も使わない。
 
 ```mermaid
 flowchart LR
-    U[シェル / ほかのプログラム] --> P[homectl]
-    I[iPhone<br/>ホームアプリ・Siri] -->|HomeKit<br/>LAN| P
-    P -->|ECHONET Lite<br/>UDP 3610| A[エアコン]
-    P -->|Bluetooth LE| H[Hue 電球]
-    P -.->|Tuya ローカル<br/>TCP 6668| L["Wi-Fi 照明 (Tuya)"]
-    P -->|IPP<br/>TCP 631| R[プリンタ]
+    U[シェル / ほかのプログラム] --> AC[homectl-ac] & HU[homectl-hue] & LI[homectl-light] & PR[homectl-printer]
+    I[iPhone<br/>ホームアプリ・Siri] -->|HomeKit<br/>LAN| HK[homectl-homekit]
+    HK --> A & H & L
+    AC -->|ECHONET Lite<br/>UDP 3610| A[エアコン]
+    HU -->|Bluetooth LE| H[Hue 電球]
+    LI -.->|Tuya ローカル<br/>TCP 6668| L["Wi-Fi 照明 (Tuya)"]
+    PR -->|IPP<br/>TCP 631| R[プリンタ]
 ```
 
 このリポジトリにあるのは CLI だけ。どのユーザーで動かすか、systemd の unit、外 (AI など) からの呼び方は、使う側で決める。作者の Raspberry Pi での使い方は [gw31415/dotfiles の pi/](https://github.com/gw31415/dotfiles/tree/main/pi) にある。
@@ -18,22 +19,26 @@ flowchart LR
 
 | 部分 | やること |
 |---|---|
-| `homectl` | Go で書いた 1 つのバイナリ (依存なし、約 10 MB)。エアコン (ECHONET Lite)、Tuya の照明、Hue 電球 (BlueZ の D-Bus 経由で BLE) を操作する |
-| `homectl homekit` | HomeKit ブリッジとして常駐し、Apple の「ホーム」から家電を操作できるようにする ([brutella/hap](https://github.com/brutella/hap))。下の「Apple のホーム」 |
+| `homectl-ac` | エアコン (ECHONET Lite)。下の「使い方」 |
+| `homectl-hue` | Hue 電球 (BlueZ の D-Bus 経由で BLE)。下の「Philips Hue」 |
+| `homectl-light` | Tuya の Wi-Fi 照明。下の「Smart Life (Tuya) の照明」 |
+| `homectl-homekit` | HomeKit ブリッジとして常駐し、Apple の「ホーム」から家電を操作できるようにする ([brutella/hap](https://github.com/brutella/hap))。下の「Apple のホーム」 |
 | `tools/homectl-tuya-keys` | Tuya の照明の local_key を一度だけ取り出す (Python) |
-| `homectl presence watch` | iPhone などが LAN につながった / 切れたを JSONL で流す。下の「Wi-Fi の接続を見張る」 |
-| `homectl printer` | LAN のプリンタ (IPP Everywhere / AirPrint) で印刷し、状態とトナーの残りを見る。下の「プリンタ」 |
+| `homectl-presence` | iPhone などが LAN につながった / 切れたを JSONL で流す。下の「Wi-Fi の接続を見張る」 |
+| `homectl-printer` | LAN のプリンタ (IPP Everywhere / AirPrint) で印刷し、状態とトナーの残りを見る。下の「プリンタ」 |
+
+どれも Go で書いた依存なしの 1 バイナリ (`cmd/` の下に 1 つずつ。共通の部分は `internal/`)。MuPDF を静的リンクするのは印刷込みの `homectl-printer` だけ。設定はどれも同じ `~/.config/homectl/homectl.json` を読む。
 
 エアコンの IP は最初に見つけたときに `~/.config/homectl/homectl.json` に覚え、応答がなくなったらマルチキャストで探し直す。
 
 ## 使い方 (Pi 上)
 
 ```sh
-homectl ac status
-homectl ac on --mode cool --temp 26     # --mode auto|cool|heat|dry|fan, --temp 16-30, --fan auto|1-8
-homectl ac set --temp 25                 # 電源はそのまま
-homectl ac off
-homectl discover                         # LAN 上の ECHONET Lite 機器
+homectl-ac status
+homectl-ac on --mode cool --temp 26     # --mode auto|cool|heat|dry|fan, --temp 16-30, --fan auto|1-8
+homectl-ac set --temp 25                 # 電源はそのまま
+homectl-ac off
+homectl-ac discover                      # LAN 上の ECHONET Lite 機器
 ```
 
 どれも最後に状態を JSON で 1 行出す。
@@ -43,11 +48,11 @@ homectl discover                         # LAN 上の ECHONET Lite 機器
 Bluetooth 対応の Hue 電球を、ブリッジも Zigbee ドングルも使わずに Pi 内蔵の Bluetooth で操作する。
 
 ```sh
-homectl hue discover                          # 近くの Hue 電球 (10 秒)
-homectl hue status                            # 設定にある電球すべて
-homectl hue on desk --brightness 60           # 名前を付けると 1 つだけ。明るさ 1-100
-homectl hue set desk --ct 370                 # 色温度 (mired, 153-500)。対応する電球だけ
-homectl hue off
+homectl-hue discover                          # 近くの Hue 電球 (10 秒)
+homectl-hue status                            # 設定にある電球すべて
+homectl-hue on desk --brightness 60           # 名前を付けると 1 つだけ。明るさ 1-100
+homectl-hue set desk --ct 370                 # 色温度 (mired, 153-500)。対応する電球だけ
+homectl-hue off
 ```
 
 電球ごとに 1 行、`{"name", "address", "model", "power", "brightness", "ct"}` の JSON を出す。接続は毎回つないで切る。GATT の UUID と値の形は [HueBLE](https://github.com/flip-dots/HueBLE) に合わせてある。
@@ -62,10 +67,10 @@ homectl hue off
 Smart Life アプリ (Tuya) で操作できる Wi-Fi 照明を、LAN 内で直接操作する。ニトリ「スマート LED シーリングライト ネクト」(プロトコル 3.3) で確かめた。3.4 は偽の機器でしか試していない。
 
 ```sh
-homectl light discover                              # Tuya 機器のブロードキャストを 15 秒聞く (id と版が分かる)
-homectl light status
-homectl light on --brightness 80 --color-temp 20    # 明るさ 1-100、色温度 0 (電球色) - 100 (昼光色)
-homectl light off
+homectl-light discover                              # Tuya 機器のブロードキャストを 15 秒聞く (id と版が分かる)
+homectl-light status
+homectl-light on --brightness 80 --color-temp 20    # 明るさ 1-100、色温度 0 (電球色) - 100 (昼光色)
+homectl-light off
 ```
 
 - プロトコル 3.3 / 3.4 に対応。3.5 は未対応。暗号 (AES) も標準ライブラリだけで書いてある。
@@ -73,11 +78,11 @@ homectl light off
   - `tools/homectl-tuya-keys` (PC などで。`pip install tuya-device-sharing-sdk cryptography` が要る): Home Assistant の Tuya 連携と同じ QR ログインを使う。Smart Life アプリの「ユーザーコード」を渡し、出てきた QR をアプリで読むと、照明の id と local_key をファイルに書く (表示はしない)。
     ```sh
     homectl-tuya-keys <ユーザーコード> --out light.json
-    homectl light configure < light.json     # Pi で
+    homectl-light configure < light.json     # Pi で
     rm light.json
     ```
   - または [tinytuya](https://github.com/jasonacox/tinytuya) の `python -m tinytuya wizard` (Tuya IoT Platform の開発者アカウントが要る)。
-- 設定 (`~/.config/homectl/homectl.json`、権限 600)。`light configure` が書く。IP を省くと最初の操作のときに LAN で探して覚える:
+- 設定 (`~/.config/homectl/homectl.json`、権限 600)。`homectl-light configure` が書く。IP を省くと最初の操作のときに LAN で探して覚える:
 
 ```json
 {
@@ -90,7 +95,7 @@ homectl light off
 }
 ```
 
-DP (データポイント) は Tuya の照明 (カテゴリ `dj`) の標準 (20 電源 / 21 モード / 22 明るさ 10–1000 / 23 色温度 0–1000) を使う。機種で違うときは `"dps": {"power": "1", "mode": "2", "brightness": "3", "color_temp": "4"}` と `"range": {"brightness": [25, 255], "color_temp": [0, 255]}` で上書きする。`homectl light status` の `raw` に機器の生の DP が出るので、それを見て決める。
+DP (データポイント) は Tuya の照明 (カテゴリ `dj`) の標準 (20 電源 / 21 モード / 22 明るさ 10–1000 / 23 色温度 0–1000) を使う。機種で違うときは `"dps": {"power": "1", "mode": "2", "brightness": "3", "color_temp": "4"}` と `"range": {"brightness": [25, 255], "color_temp": [0, 255]}` で上書きする。`homectl-light status` の `raw` に機器の生の DP が出るので、それを見て決める。
 
 ## Apple のホーム (HomeKit)
 
@@ -107,7 +112,7 @@ DP (データポイント) は Tuya の照明 (カテゴリ `dj`) の標準 (20 
 - ホーム以外 (CLI・メーカーのアプリ) での変更は、定期的に読んで映す。既定はエアコンと照明 60 秒、Hue 600 秒 (Bluetooth をつなぐあいだスマホの Hue アプリが使えなくなるので長め)。
 - ECHONET Lite のポートや Hue の接続は CLI と取り合わないようにしてある。
 
-`homectl homekit` を systemd などで常駐させ (設定を持つユーザーで動かす)、ペアリングのコード (xxx-xx-xxx) をログから拾う。
+`homectl-homekit` を systemd などで常駐させ (設定を持つユーザーで動かす)、ペアリングのコード (xxx-xx-xxx) をログから拾う。
 
 ホームアプリの「+」→「アクセサリを追加」→「その他のオプション」で「homectl」を選び、上のコードを入れる。
 
@@ -121,7 +126,7 @@ DP (データポイント) は Tuya の照明 (カテゴリ `dj`) の標準 (20 
 iPhone などが家の LAN につながった / 切れたを見張り、変わるたびに 1 行の JSON (JSONL) を標準出力に流す。常駐のサービスにはせず、動かしているあいだだけ流す。位置情報や在宅の判定、家電をどう動かすかは、これを読む側で決める。
 
 ```sh
-homectl presence watch --mac aa:bb:cc:dd:ee:ff [--interval 60] [--away-after 600]
+homectl-presence watch --mac aa:bb:cc:dd:ee:ff [--interval 60] [--away-after 600]
 ```
 
 ```json
@@ -143,21 +148,21 @@ iPhone では、設定 > Wi-Fi > 家のネットワークの (i) で「プライ
 AirPrint / IPP Everywhere に対応したプリンタを、CUPS を使わずに IPP で直接使う。常駐はしない。
 
 ```sh
-homectl printer status                       # 状態・トナー (%)・用紙
-homectl printer print < doc.pdf              # 印刷 (A4)。形式は中身から当てる
-homectl printer print --sides long --color mono --pages 1-3 --copies 2 --title 見積書 < doc.pdf
-echo 'こんにちは' | homectl printer print     # テキスト (UTF-8)
-homectl printer print --wait < doc.pdf       # 刷り終わるまで待つ (失敗なら終了コード 1)
-homectl printer print --dry-run < doc.pdf    # 送らずにページ数だけ
-homectl printer jobs [--all]                 # ジョブの一覧
-homectl printer job 12 / cancel 12
-homectl printer discover                     # LAN の IPP プリンタ (mDNS)
+homectl-printer status                       # 状態・トナー (%)・用紙
+homectl-printer print < doc.pdf              # 印刷 (A4)。形式は中身から当てる
+homectl-printer print --sides long --color mono --pages 1-3 --copies 2 --title 見積書 < doc.pdf
+echo 'こんにちは' | homectl-printer print     # テキスト (UTF-8)
+homectl-printer print --wait < doc.pdf       # 刷り終わるまで待つ (失敗なら終了コード 1)
+homectl-printer print --dry-run < doc.pdf    # 送らずにページ数だけ
+homectl-printer jobs [--all]                 # ジョブの一覧
+homectl-printer job 12 / cancel 12
+homectl-printer discover                     # LAN の IPP プリンタ (mDNS)
 ```
 
-- 文書は標準入力で渡す (SSH 越しでも `ssh pi homectl printer print < doc.pdf` でよい)。32 MB まで。
+- 文書は標準入力で渡す (SSH 越しでも `ssh pi homectl-printer print < doc.pdf` でよい)。32 MB まで。
 - 受け付けるのは PDF・PNG・JPEG・GIF・BMP・TIFF・SVG・HTML・テキスト (UTF-8)・EPUB など、[MuPDF](https://mupdf.com/) の開けるもの。
 - PDF を受け付けないプリンタが多いので、MuPDF で 1 ページずつ A4 600dpi に描き、PWG ラスタにして送る。帯 (64 行) ごとに描くのでメモリは 20 MB ほどで済み、Pi Zero でも 1 ページ 4 秒ほど。macOS の AirPrint も PDF を 600dpi のラスタ (image/urf) にして送っており、アンチエイリアスを切って描くことで、Mac から刷ったものとほぼ画素の単位で揃えてある。
-- MuPDF (C、AGPL-3.0) は cgo で静的リンクする。**このリポジトリには含めない**ので、印刷を使うなら MuPDF を用意してビルドする。用意しないでビルドした homectl (`make pi`) では `printer print` だけが使えない (状態・ジョブは使える)。
+- MuPDF (C、AGPL-3.0) は cgo で静的リンクする。**このリポジトリには含めない**ので、印刷を使うなら MuPDF を用意してビルドする。用意しないでビルドした homectl-printer (`make pi`) では `print` だけが使えない (状態・ジョブは使える)。
 
   ```sh
   # MuPDF のソースを取ってきて、zig で ARMv6 (Pi Zero) 向けにビルドする (Mac で 1〜2 分)
@@ -165,7 +170,7 @@ homectl printer discover                     # LAN の IPP プリンタ (mDNS)
   make -C mupdf-1.26.10-source -j8 libs OS=Linux build=release HAVE_X11=no HAVE_GLUT=no HAVE_CURL=no \
     CC="zig cc -target arm-linux-musleabihf -mcpu=arm1176jzf_s" CXX="zig c++ -target arm-linux-musleabihf -mcpu=arm1176jzf_s" AR="zig ar" \
     XCFLAGS="-DTOFU_CJK_EXT -DTOFU_EMOJI -DTOFU_HISTORIC -DTOFU_SYMBOL -DTOFU_SIL -DFZ_ENABLE_JS=0"
-  make pi-mupdf MUPDF=$PWD/mupdf-1.26.10-source   # → dist/homectl-linux-armv6 (約 30 MB、静的リンク)
+  make pi-mupdf MUPDF=$PWD/mupdf-1.26.10-source   # → dist/linux-armv6/homectl-printer (約 30 MB、静的リンク)
   ```
 
   リンクしたバイナリを人に配るなら、MuPDF の AGPL に従うこと。作者は dotfiles の pi/ でこれを自動でやっている。
@@ -188,16 +193,16 @@ Pi とエアコンが同じ LAN にいること。UDP 3610 (マルチキャス�
 ビルドは Go があればどこでも (Mac でも) できる。Pi Zero (ARMv6) 向け:
 
 ```sh
-make pi        # = GOOS=linux GOARCH=arm GOARM=6 CGO_ENABLED=0 go build -o dist/homectl-linux-armv6 ./cmd/homectl
-scp dist/homectl-linux-armv6 <Pi>:/tmp/homectl
+make pi        # → dist/linux-armv6/homectl-ac など (cmd/ の下を 1 つずつ GOARM=6 CGO_ENABLED=0 でビルド)
+scp dist/linux-armv6/homectl-ac <Pi>:/tmp/     # 要るものだけ
 ```
 
 Pi で:
 
 ```sh
-sudo install -m755 /tmp/homectl /usr/local/bin/homectl
-homectl discover      # エアコン (0130xx) が出れば OK
-homectl ac status
+sudo install -m755 /tmp/homectl-ac /usr/local/bin/
+homectl-ac discover   # エアコン (0130xx) が出れば OK
+homectl-ac status
 ```
 
 64bit の OS なら `make arm64`。Python も venv も要らない。
@@ -206,7 +211,7 @@ Hue を使うなら、Bluetooth (BlueZ) を有効にする。
 
 ```sh
 sudo rfkill unblock bluetooth && bluetoothctl power on
-homectl hue discover
+homectl-hue discover
 ```
 
 見つけたアドレスに名前を付けて `~/.config/homectl/homectl.json` に書く:

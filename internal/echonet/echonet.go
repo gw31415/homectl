@@ -224,7 +224,7 @@ func (el *EL) AirconIP() (string, error) {
 	return "", errors.New("エアコンが見つからない")
 }
 
-// Status は homectl ac status の JSON と同じ形。
+// Status は homectl-ac status の JSON と同じ形。
 type Status struct {
 	IP          string `json:"ip"`
 	Power       string `json:"power"`
