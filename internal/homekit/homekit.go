@@ -327,7 +327,7 @@ func newHueLight(name, addr string, poll int) (*accessory.A, *worker) {
 
 	control := func(action string, b *int) error {
 		st, err := retry(func() (*hue.State, error) {
-			unlock, err := hue.Lock() // CLI の homectl-hue と同じ鍵で 1 本ずつ
+			unlock, err := hue.Lock() // CLI の hue と同じ鍵で 1 本ずつ
 			if err != nil {
 				return nil, err
 			}

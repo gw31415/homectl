@@ -1,4 +1,4 @@
-// homectl-homekit: エアコン・照明・Hue を Apple の「ホーム」(HomeKit) に出すブリッジとして常駐する。
+// homekit: エアコン・照明・Hue を Apple の「ホーム」(HomeKit) に出すブリッジとして常駐する。
 // systemd の homectl-homekit@.service から動かす。
 package main
 
@@ -10,7 +10,7 @@ import (
 	"github.com/gw31415/homectl/internal/homekit"
 )
 
-const usage = `usage: homectl-homekit
+const usage = `usage: homekit
 
 エアコン・照明・Hue を Apple の「ホーム」に出す HomeKit ブリッジとして常駐する。
 ペアリングのコードはログ (標準エラー) に出る。

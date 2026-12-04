@@ -1,8 +1,8 @@
-// homectl-light: Smart Life (Tuya) の Wi-Fi 照明 (ニトリ「ネクト」など) を LAN 内で操作する。
+// light: Smart Life (Tuya) の Wi-Fi 照明 (ニトリ「ネクト」など) を LAN 内で操作する。
 //
-//	homectl-light status|on|off|set [--brightness 1-100] [--color-temp 0-100]
-//	homectl-light discover
-//	homectl-light configure < light.json
+//	light status|on|off|set [--brightness 1-100] [--color-temp 0-100]
+//	light discover
+//	light configure < light.json
 package main
 
 import (
@@ -13,7 +13,7 @@ import (
 	"github.com/gw31415/homectl/internal/tuya"
 )
 
-const usage = `usage: homectl-light {status,on,off,set,discover,configure} [--brightness 1-100] [--color-temp 0-100]
+const usage = `usage: light {status,on,off,set,discover,configure} [--brightness 1-100] [--color-temp 0-100]
 
 照明 (Tuya ローカル。ニトリ「ネクト」など)。色温度は 0 が電球色、100 が昼光色。
   status / on / off / set   状態を JSON で 1 行出す。set は電源はそのまま

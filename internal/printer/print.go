@@ -121,7 +121,7 @@ type document interface {
 var openDocument func(path string) (document, error)
 
 // ErrNoRenderer は MuPDF なしでビルドした homectl で印刷しようとしたとき。
-var ErrNoRenderer = errors.New("この homectl-printer は印刷用の MuPDF なしでビルドされている (-tags mupdf でビルドする。README の「プリンタ」)")
+var ErrNoRenderer = errors.New("この printer は印刷用の MuPDF なしでビルドされている (-tags mupdf でビルドする。README の「プリンタ」)")
 
 // selectPages は "1-3,5,N" を解く (N は最後のページ)。
 func selectPages(spec string, all []pageBox) ([]pageBox, error) {

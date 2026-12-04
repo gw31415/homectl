@@ -1,6 +1,6 @@
-// homectl-presence: iPhone などが LAN につながった / 切れたを、変わるたびに 1 行 JSON で出す。
+// presence: iPhone などが LAN につながった / 切れたを、変わるたびに 1 行 JSON で出す。
 //
-//	homectl-presence watch --mac AA:BB:CC:DD:EE:FF [--interval 60] [--away-after 600]
+//	presence watch --mac AA:BB:CC:DD:EE:FF [--interval 60] [--away-after 600]
 package main
 
 import (
@@ -16,7 +16,7 @@ import (
 	"github.com/gw31415/homectl/internal/presence"
 )
 
-const usage = `usage: homectl-presence watch --mac MAC [--interval 秒] [--away-after 秒]
+const usage = `usage: presence watch --mac MAC [--interval 秒] [--away-after 秒]
 
 その機器 (iPhone など) が LAN につながった / 切れたを、変わるたびに 1 行 JSON で出す。
 つながったのは mDNS の告知を待ち受けて知る。

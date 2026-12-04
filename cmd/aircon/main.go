@@ -1,10 +1,10 @@
-// homectl-ac: エアコンを ECHONET Lite で操作する。
+// aircon: エアコンを ECHONET Lite で操作する。
 //
-//	homectl-ac status
-//	homectl-ac on  [--mode auto|cool|heat|dry|fan] [--temp 16-30] [--fan auto|1-8]
-//	homectl-ac off
-//	homectl-ac set [--mode ...] [--temp ...] [--fan ...]     # 電源はそのまま
-//	homectl-ac discover                                       # LAN の ECHONET Lite 機器を探す
+//	aircon status
+//	aircon on  [--mode auto|cool|heat|dry|fan] [--temp 16-30] [--fan auto|1-8]
+//	aircon off
+//	aircon set [--mode ...] [--temp ...] [--fan ...]     # 電源はそのまま
+//	aircon discover                                       # LAN の ECHONET Lite 機器を探す
 package main
 
 import (
@@ -14,7 +14,7 @@ import (
 	"github.com/gw31415/homectl/internal/echonet"
 )
 
-const usage = `usage: homectl-ac {status,on,off,set,discover} [--mode auto|cool|heat|dry|fan] [--temp 16-30] [--fan auto|1-8]
+const usage = `usage: aircon {status,on,off,set,discover} [--mode auto|cool|heat|dry|fan] [--temp 16-30] [--fan auto|1-8]
 
 エアコン (ECHONET Lite)。どれも最後に状態を JSON で 1 行出す。
   status     状態 (室温 room_temp も)

@@ -1,8 +1,8 @@
-// homectl-printer: LAN のプリンタ (IPP Everywhere / AirPrint) で印刷し、状態とトナーの残りを見る。
+// printer: LAN のプリンタ (IPP Everywhere / AirPrint) で印刷し、状態とトナーの残りを見る。
 // 印刷 (print) には MuPDF が要る (-tags mupdf でビルドする。README の「プリンタ」)。
 //
-//	homectl-printer status|jobs [--all]|job ID|cancel ID|discover
-//	homectl-printer print [--type pdf|png|jpg|txt|html|...] [--pages 1-3,5] [--copies N]
+//	printer status|jobs [--all]|job ID|cancel ID|discover
+//	printer print [--type pdf|png|jpg|txt|html|...] [--pages 1-3,5] [--copies N]
 //	                      [--sides one|long|short] [--color color|mono] [--title T] [--wait] [--dry-run] < 文書
 package main
 
@@ -20,7 +20,7 @@ import (
 	"github.com/gw31415/homectl/internal/printer"
 )
 
-const usage = `usage: homectl-printer {status,print,jobs,job,cancel,discover} ...
+const usage = `usage: printer {status,print,jobs,job,cancel,discover} ...
 
   status               プリンタ (IPP) の状態・トナーの残り・用紙
   print [--type T] [--pages 1-3,5] [--copies N] [--sides one|long|short] [--color color|mono]
@@ -106,7 +106,7 @@ func run(args []string) error {
 	}
 	// print
 	if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
-		return cli.UsageError("印刷するもの (PDF・画像・テキストなど) を標準入力で渡す: homectl-printer print < file.pdf")
+		return cli.UsageError("印刷するもの (PDF・画像・テキストなど) を標準入力で渡す: printer print < file.pdf")
 	}
 	typ, err := o.Choice("type", printer.Formats...)
 	if err != nil {
