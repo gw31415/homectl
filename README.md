@@ -1,10 +1,10 @@
 # homectl
 
-Raspberry Pi などから LAN 内の家電を標準プロトコルで操作する CLI 群。家電ごとに別の CLI (`aircon`・`hue` など) になっていて、要るものだけを入れればよい。いまはエアコン (ECHONET Lite) と Philips Hue の Bluetooth 電球 (ブリッジなし、BLE で直接) に対応。ニトリ「ネクト」など Smart Life (Tuya) の Wi-Fi 照明と、LAN のプリンタ (IPP) にも対応。赤外線もクラウド API も使わない。
+Raspberry Pi などから LAN 内の家電を標準プロトコルで操作する CLI 群。家電ごとに別の CLI (`aircon`・`lamp` など) になっていて、要るものだけを入れればよい。いまはエアコン (ECHONET Lite) と Philips Hue の Bluetooth 電球 (ブリッジなし、BLE で直接) に対応。ニトリ「ネクト」など Smart Life (Tuya) の Wi-Fi 照明と、LAN のプリンタ (IPP) にも対応。赤外線もクラウド API も使わない。
 
 ```mermaid
 flowchart LR
-    U[シェル / ほかのプログラム] --> AC[aircon] & HU[hue] & LI[light] & PR[printer]
+    U[シェル / ほかのプログラム] --> AC[aircon] & HU[lamp] & LI[mainlight] & PR[printer]
     I[iPhone<br/>ホームアプリ・Siri] -->|HomeKit<br/>LAN| HK[homekit]
     HK --> A & H & L
     AC -->|ECHONET Lite<br/>UDP 3610| A[エアコン]
@@ -20,8 +20,8 @@ flowchart LR
 | 部分 | やること |
 |---|---|
 | `aircon` | エアコン (ECHONET Lite)。下の「使い方」 |
-| `hue` | Hue 電球 (BlueZ の D-Bus 経由で BLE)。下の「Philips Hue」 |
-| `light` | Tuya の Wi-Fi 照明。下の「Smart Life (Tuya) の照明」 |
+| `lamp` | Hue 電球 (BlueZ の D-Bus 経由で BLE)。下の「Philips Hue」 |
+| `mainlight` | Tuya の Wi-Fi 照明。下の「Smart Life (Tuya) の照明」 |
 | `homekit` | HomeKit ブリッジとして常駐し、Apple の「ホーム」から家電を操作できるようにする ([brutella/hap](https://github.com/brutella/hap))。下の「Apple のホーム」 |
 | `tools/homectl-tuya-keys` | Tuya の照明の local_key を一度だけ取り出す (Python) |
 | `presence` | iPhone などが LAN につながった / 切れたを JSONL で流す。下の「Wi-Fi の接続を見張る」 |
@@ -48,11 +48,11 @@ aircon discover                      # LAN 上の ECHONET Lite 機器
 Bluetooth 対応の Hue 電球を、ブリッジも Zigbee ドングルも使わずに Pi 内蔵の Bluetooth で操作する。
 
 ```sh
-hue discover                          # 近くの Hue 電球 (10 秒)
-hue status                            # 設定にある電球すべて
-hue on desk --brightness 60           # 名前を付けると 1 つだけ。明るさ 1-100
-hue set desk --ct 370                 # 色温度 (mired, 153-500)。対応する電球だけ
-hue off
+lamp discover                          # 近くの Hue 電球 (10 秒)
+lamp status                            # 設定にある電球すべて
+lamp on desk --brightness 60           # 名前を付けると 1 つだけ。明るさ 1-100
+lamp set desk --ct 370                 # 色温度 (mired, 153-500)。対応する電球だけ
+lamp off
 ```
 
 電球ごとに 1 行、`{"name", "address", "model", "power", "brightness", "ct"}` の JSON を出す。接続は毎回つないで切る。GATT の UUID と値の形は [HueBLE](https://github.com/flip-dots/HueBLE) に合わせてある。
@@ -67,10 +67,10 @@ hue off
 Smart Life アプリ (Tuya) で操作できる Wi-Fi 照明を、LAN 内で直接操作する。ニトリ「スマート LED シーリングライト ネクト」(プロトコル 3.3) で確かめた。3.4 は偽の機器でしか試していない。
 
 ```sh
-light discover                              # Tuya 機器のブロードキャストを 15 秒聞く (id と版が分かる)
-light status
-light on --brightness 80 --color-temp 20    # 明るさ 1-100、色温度 0 (電球色) - 100 (昼光色)
-light off
+mainlight discover                              # Tuya 機器のブロードキャストを 15 秒聞く (id と版が分かる)
+mainlight status
+mainlight on --brightness 80 --color-temp 20    # 明るさ 1-100、色温度 0 (電球色) - 100 (昼光色)
+mainlight off
 ```
 
 - プロトコル 3.3 / 3.4 に対応。3.5 は未対応。暗号 (AES) も標準ライブラリだけで書いてある。
@@ -78,11 +78,11 @@ light off
   - `tools/homectl-tuya-keys` (PC などで。`pip install tuya-device-sharing-sdk cryptography` が要る): Home Assistant の Tuya 連携と同じ QR ログインを使う。Smart Life アプリの「ユーザーコード」を渡し、出てきた QR をアプリで読むと、照明の id と local_key をファイルに書く (表示はしない)。
     ```sh
     homectl-tuya-keys <ユーザーコード> --out light.json
-    light configure < light.json     # Pi で
+    mainlight configure < light.json     # Pi で
     rm light.json
     ```
   - または [tinytuya](https://github.com/jasonacox/tinytuya) の `python -m tinytuya wizard` (Tuya IoT Platform の開発者アカウントが要る)。
-- 設定 (`~/.config/homectl/homectl.json`、権限 600)。`light configure` が書く。IP を省くと最初の操作のときに LAN で探して覚える:
+- 設定 (`~/.config/homectl/homectl.json`、権限 600)。`mainlight configure` が書く。IP を省くと最初の操作のときに LAN で探して覚える:
 
 ```json
 {
@@ -95,7 +95,7 @@ light off
 }
 ```
 
-DP (データポイント) は Tuya の照明 (カテゴリ `dj`) の標準 (20 電源 / 21 モード / 22 明るさ 10–1000 / 23 色温度 0–1000) を使う。機種で違うときは `"dps": {"power": "1", "mode": "2", "brightness": "3", "color_temp": "4"}` と `"range": {"brightness": [25, 255], "color_temp": [0, 255]}` で上書きする。`light status` の `raw` に機器の生の DP が出るので、それを見て決める。
+DP (データポイント) は Tuya の照明 (カテゴリ `dj`) の標準 (20 電源 / 21 モード / 22 明るさ 10–1000 / 23 色温度 0–1000) を使う。機種で違うときは `"dps": {"power": "1", "mode": "2", "brightness": "3", "color_temp": "4"}` と `"range": {"brightness": [25, 255], "color_temp": [0, 255]}` で上書きする。`mainlight status` の `raw` に機器の生の DP が出るので、それを見て決める。
 
 ## Apple のホーム (HomeKit)
 
@@ -211,7 +211,7 @@ Hue を使うなら、Bluetooth (BlueZ) を有効にする。
 
 ```sh
 sudo rfkill unblock bluetooth && bluetoothctl power on
-hue discover
+lamp discover
 ```
 
 見つけたアドレスに名前を付けて `~/.config/homectl/homectl.json` に書く:

@@ -1,7 +1,7 @@
-// hue: Philips Hue の Bluetooth 電球を、ブリッジなしで BLE で直接操作する。
+// lamp: Philips Hue の Bluetooth 電球を、ブリッジなしで BLE で直接操作する。
 //
-//	hue status|on|off|set [NAME] [--brightness 1-100] [--ct 153-500]
-//	hue discover
+//	lamp status|on|off|set [NAME] [--brightness 1-100] [--ct 153-500]
+//	lamp discover
 package main
 
 import (
@@ -14,7 +14,7 @@ import (
 	"github.com/gw31415/homectl/internal/hue"
 )
 
-const usage = `usage: hue {status,on,off,set,discover} [NAME] [--brightness 1-100] [--ct 153-500]
+const usage = `usage: lamp {status,on,off,set,discover} [NAME] [--brightness 1-100] [--ct 153-500]
 
 Philips Hue (Bluetooth)。NAME を省くと設定にある電球すべて。電球ごとに JSON を 1 行出す。
   status / on / off / set   set は電源はそのまま。--ct は色温度 (mired)

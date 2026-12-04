@@ -9,7 +9,7 @@ Home Assistant の Tuya 連携と同じ QR ログインを使うので、Tuya �
 1. 標準エラーに QR の中身 (tuyaSmart--qrLogin?token=...) を出す。QR コードにして Smart Life アプリで読む。
 2. ログインが許可されたら機器の一覧 (名前・カテゴリ・id) を標準エラーに出す。local_key は表示しない。
 3. --pick に合う機器 (無ければカテゴリ dj = 照明 の最初の 1 台) を {"id", "key", "name"} として --out に書く (権限 600)。
-   Pi には `light configure < light.json` で入れる。
+   Pi には `mainlight configure < light.json` で入れる。
 4. 最後にこのログインを無効にする。
 """
 import argparse

@@ -50,7 +50,7 @@ func Load() (*LightConf, error) {
 	}
 	var c LightConf
 	if !conf.Get("light", &c) || c.ID == "" || c.Key == "" {
-		return nil, errors.New("照明の設定がない (light configure で id と local_key を入れる)")
+		return nil, errors.New("照明の設定がない (mainlight configure で id と local_key を入れる)")
 	}
 	if c.IP == "" {
 		found, err := Discover(12 * time.Second)
@@ -112,7 +112,7 @@ func Configure(r io.Reader) (map[string]any, error) {
 	return map[string]any{"configured": id, "name": allowed["name"]}, nil
 }
 
-// LightStatus は light status の JSON と同じ形。
+// LightStatus は mainlight status の JSON と同じ形。
 type LightStatus struct {
 	Power      string         `json:"power"`
 	Mode       any            `json:"mode"`
