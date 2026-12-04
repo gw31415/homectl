@@ -2,7 +2,7 @@
 //
 // プリンタの場所は最初に mDNS (_ipp._tcp) で見つけて ~/.config/homectl/homectl.json の "printer" に覚え、
 // 応答がなくなったら探し直す (UUID が同じものを選ぶ)。
-// 印刷は PDF・画像・テキストなどを mutool (MuPDF) で A4 600dpi のラスタにして、PWG ラスタで送る。
+// 印刷は PDF・画像・テキストなどを MuPDF (cgo、ビルドタグ mupdf) で A4 600dpi のラスタにして、PWG ラスタで送る。
 package printer
 
 import (

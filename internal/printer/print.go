@@ -1,20 +1,13 @@
 package printer
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"image"
-	_ "image/gif"
-	_ "image/jpeg"
-	_ "image/png"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -40,7 +33,7 @@ func tmpBase() string {
 	return base
 }
 
-// Formats は --type に渡せる形式。mutool が開けるもの。
+// Formats は --type に渡せる形式。MuPDF が開けるもの。
 var Formats = []string{"pdf", "png", "jpg", "gif", "bmp", "tiff", "svg", "html", "txt", "epub", "xps", "cbz"}
 
 // Options は印刷の指定。
@@ -115,82 +108,20 @@ type pageBox struct {
 	w, h float64 // 向き (Rotate) を入れたあとの大きさ (pt)
 }
 
-var (
-	rePage = regexp.MustCompile(`<page pagenum="(\d+)"`)
-	reBox  = regexp.MustCompile(`<(MediaBox|CropBox) l="([-\d.]+)" b="([-\d.]+)" r="([-\d.]+)" t="([-\d.]+)"`)
-	reRot  = regexp.MustCompile(`<Rotate v="(-?\d+)"`)
-)
-
-// pdfPages は mutool pages で各ページの大きさを読む。
-func pdfPages(ctx context.Context, path string) ([]pageBox, error) {
-	out, err := exec.CommandContext(ctx, "mutool", "pages", path).Output()
-	if err != nil {
-		return nil, mutoolErr("mutool pages", err)
-	}
-	var pages []pageBox
-	var cur *pageBox
-	var crop bool
-	var rot int
-	done := func() {
-		if cur != nil {
-			if rot%180 != 0 {
-				cur.w, cur.h = cur.h, cur.w
-			}
-			pages = append(pages, *cur)
-		}
-	}
-	for _, line := range strings.Split(string(out), "\n") {
-		if m := rePage.FindStringSubmatch(line); m != nil {
-			done()
-			n, _ := strconv.Atoi(m[1])
-			cur, crop, rot = &pageBox{num: n}, false, 0
-			continue
-		}
-		if cur == nil {
-			continue
-		}
-		if m := reBox.FindStringSubmatch(line); m != nil && !(crop && m[1] == "MediaBox") {
-			f := func(s string) float64 { v, _ := strconv.ParseFloat(s, 64); return v }
-			cur.w, cur.h = f(m[4])-f(m[2]), f(m[5])-f(m[3])
-			if cur.w < 0 {
-				cur.w = -cur.w
-			}
-			if cur.h < 0 {
-				cur.h = -cur.h
-			}
-			crop = crop || m[1] == "CropBox"
-		}
-		if m := reRot.FindStringSubmatch(line); m != nil {
-			rot, _ = strconv.Atoi(m[1])
-		}
-	}
-	done()
-	if len(pages) == 0 {
-		return nil, errors.New("ページが 1 つもない")
-	}
-	return pages, nil
+// document は描ける文書。描くのは MuPDF (mupdf.go、ビルドタグ mupdf のときだけ)。
+type document interface {
+	Pages() ([]pageBox, error)
+	// Render は num ページ目 (1 から) を rot 度回し、zoom 倍 (1 = 72dpi) で描く。
+	// 描く大きさが決まったら page を呼び、返った関数に上から 1 行ずつ渡す。
+	Render(num, rot int, zoom float64, gray bool, page func(w, h int) (func([]byte) error, error)) error
+	Close()
 }
 
-func mutoolErr(what string, err error) error {
-	var ee *exec.ExitError
-	if errors.As(err, &ee) && len(ee.Stderr) > 0 {
-		msg := strings.TrimSpace(string(ee.Stderr))
-		var keep []string
-		for _, l := range strings.Split(msg, "\n") {
-			if !strings.HasPrefix(l, "warning:") {
-				keep = append(keep, l)
-			}
-		}
-		if len(keep) > 0 {
-			msg = strings.Join(keep, "; ")
-		}
-		return fmt.Errorf("%s: %s", what, msg)
-	}
-	if errors.Is(err, exec.ErrNotFound) {
-		return errors.New("mutool が無い (apt install mupdf-tools)")
-	}
-	return fmt.Errorf("%s: %w", what, err)
-}
+// openDocument は MuPDF を入れてビルドしたときだけ nil でない。
+var openDocument func(path string) (document, error)
+
+// ErrNoRenderer は MuPDF なしでビルドした homectl で印刷しようとしたとき。
+var ErrNoRenderer = errors.New("この homectl は印刷用の MuPDF なしでビルドされている (-tags mupdf でビルドする。README の「プリンタ」)")
 
 // selectPages は "1-3,5,N" を解く (N は最後のページ)。
 func selectPages(spec string, all []pageBox) ([]pageBox, error) {
@@ -274,7 +205,10 @@ func Print(ctx context.Context, r io.Reader, opt Options) (Result, error) {
 			return Result{}, fmt.Errorf("形式が分からない。--type で指定する (%s)", strings.Join(Formats, ", "))
 		}
 	}
-	// mutool は拡張子で形式を決める
+	if openDocument == nil {
+		return Result{}, ErrNoRenderer
+	}
+	// MuPDF は拡張子で形式を決める
 	src := in + "." + kind
 	if err := os.Rename(in, src); err != nil {
 		return Result{}, err
@@ -285,27 +219,14 @@ func Print(ctx context.Context, r io.Reader, opt Options) (Result, error) {
 	case "png", "jpg", "gif", "bmp", "tiff", "svg", "cbz":
 		fit = true
 	}
-	var imgCfg *image.Config
-	if c, _, err := image.DecodeConfig(bytes.NewReader(head)); err == nil {
-		imgCfg = &c
-	}
-	doc := src
-	if kind != "pdf" {
-		doc = filepath.Join(dir, "doc.pdf")
-		// テキストや HTML は A4 (595x842pt) に流し込む
-		cmd := exec.CommandContext(ctx, "mutool", "convert", "-W", "595", "-H", "842", "-o", doc, src)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return Result{}, mutoolErr("mutool convert", &exec.ExitError{ProcessState: cmd.ProcessState, Stderr: out})
-		}
-		os.Remove(src)
-	}
-	all, err := pdfPages(ctx, doc)
+	doc, err := openDocument(src)
 	if err != nil {
 		return Result{}, err
 	}
-	// 画像は mutool convert で 1 枚の PDF になる。大きさは画像のほうから (DPI の情報に左右されないように)
-	if imgCfg != nil && len(all) == 1 {
-		all[0].w, all[0].h = float64(imgCfg.Width), float64(imgCfg.Height)
+	defer doc.Close()
+	all, err := doc.Pages()
+	if err != nil {
+		return Result{}, err
 	}
 	pages, err := selectPages(opt.Pages, all)
 	if err != nil {
@@ -328,6 +249,19 @@ func Print(ctx context.Context, r io.Reader, opt Options) (Result, error) {
 		return res, nil
 	}
 
+	// HOMECTL_PRINT_TO=<ファイル> なら、プリンタに送らず PWG ラスタをそのファイルに書く (確かめる用)。
+	if to := os.Getenv("HOMECTL_PRINT_TO"); to != "" {
+		f, err := os.Create(to)
+		if err != nil {
+			return Result{}, err
+		}
+		if err := render(f, doc, pages, fit, opt.Mono, duplex, tumble); err != nil {
+			f.Close()
+			return Result{}, err
+		}
+		return res, f.Close()
+	}
+
 	p, _, err := Open(ctx)
 	if err != nil {
 		return Result{}, err
@@ -335,7 +269,7 @@ func Print(ctx context.Context, r io.Reader, opt Options) (Result, error) {
 
 	pr, pw := io.Pipe()
 	go func() {
-		pw.CloseWithError(render(ctx, pw, doc, pages, fit, opt.Mono, duplex, tumble))
+		pw.CloseWithError(render(pw, doc, pages, fit, opt.Mono, duplex, tumble))
 	}()
 	req := newRequest(opPrintJob, p.URI)
 	title := opt.Title
@@ -365,51 +299,40 @@ func Print(ctx context.Context, r io.Reader, opt Options) (Result, error) {
 	return res, nil
 }
 
-// render は選んだページを 1 枚ずつ mutool で描き、PWG ラスタにして w に書く。
-func render(ctx context.Context, w io.Writer, doc string, pages []pageBox, fit, mono, duplex, tumble bool) error {
+// render は選んだページを 1 枚ずつ描き、PWG ラスタにして w に書く。
+func render(w io.Writer, doc document, pages []pageBox, fit, mono, duplex, tumble bool) error {
 	pw, err := newPWG(w, A4, mono, duplex, tumble, len(pages))
 	if err != nil {
 		return err
 	}
-	cs := "rgb"
-	if mono {
-		cs = "gray"
-	}
+	W, H := float64(A4.WidthPx), float64(A4.HeightPx)
 	for i, pg := range pages {
 		rot := 0
+		pw_, ph_ := pg.w, pg.h
 		if pg.w > pg.h*1.01 { // 横長は 90 度回して縦の用紙に
 			rot = 90
+			pw_, ph_ = pg.h, pg.w
 		}
 		// このプリンタの裏面 (pwg-raster-document-sheet-back = rotated) は、長辺とじのとき 180 度回して渡す
 		if duplex && !tumble && i%2 == 1 {
 			rot += 180
 		}
-		// -A 0: アンチエイリアスを切る。macOS の AirPrint (cupsfilter → image/urf) も白黒 2 値の縁で描くので、
-		// これで Mac から刷ったときと画素の単位で揃う (縁の 1 画素の差だけ)。灰色の縁はレーザーで網点になり、文字がぼやける。
-		args := []string{"draw", "-q", "-A", "0", "-F", "pnm", "-c", cs, "-w", strconv.Itoa(A4.WidthPx), "-h", strconv.Itoa(A4.HeightPx),
-			"-R", strconv.Itoa(rot % 360), "-B", "64", "-o", "-"}
+		// 用紙に収まる倍率。画像などは広げ、文書は 600dpi の原寸より大きくしない。
+		zoom := min(W/pw_, H/ph_)
 		if !fit {
-			args = append(args, "-r", strconv.Itoa(dpi))
+			zoom = min(zoom, dpi/72.0)
 		}
-		args = append(args, doc, strconv.Itoa(pg.num))
-		cmd := exec.CommandContext(ctx, "mutool", args...)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		out, err := cmd.StdoutPipe()
+		var end func() error
+		err := doc.Render(pg.num, rot%360, zoom, mono, func(w, h int) (func([]byte) error, error) {
+			row, e, err := pw.begin(w, h)
+			end = e
+			return row, err
+		})
 		if err != nil {
 			return err
 		}
-		if err := cmd.Start(); err != nil {
-			return mutoolErr("mutool draw", err)
-		}
-		perr := pw.page(bufio.NewReaderSize(out, 64<<10))
-		io.Copy(io.Discard, out)
-		werr := cmd.Wait()
-		if werr != nil {
-			return mutoolErr(fmt.Sprintf("mutool draw (%d ページ目)", pg.num), &exec.ExitError{ProcessState: cmd.ProcessState, Stderr: stderr.Bytes()})
-		}
-		if perr != nil {
-			return perr
+		if err := end(); err != nil {
+			return err
 		}
 	}
 	return pw.Flush()

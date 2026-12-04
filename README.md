@@ -155,9 +155,21 @@ homectl printer discover                     # LAN の IPP プリンタ (mDNS)
 ```
 
 - 文書は標準入力で渡す (SSH 越しでも `ssh pi homectl printer print < doc.pdf` でよい)。32 MB まで。
-- 受け付けるのは PDF・PNG・JPEG・GIF・BMP・TIFF・SVG・HTML・テキスト (UTF-8)・EPUB など、[MuPDF](https://mupdf.com/) の開けるもの。`mutool` (Debian では `apt install mupdf-tools`) が要る。
-- PDF を受け付けないプリンタが多いので、`mutool` で 1 ページずつ A4 600dpi に描き、PWG ラスタにして送る。帯ごとに描くのでメモリは数 MB で済む (Pi Zero でも動く)。macOS の AirPrint も PDF を 600dpi のラスタ (image/urf) にして送っており、アンチエイリアスを切って描くことで、Mac から刷ったものと縁の 1 画素の差まで揃えてある。
-- 画像と SVG は用紙いっぱいに広げ、PDF は原寸 (A4 より大きければ縮める)。横長のページは 90 度回す。テキストと HTML は A4 に流し込む (日本語のフォントは MuPDF に入っている)。
+- 受け付けるのは PDF・PNG・JPEG・GIF・BMP・TIFF・SVG・HTML・テキスト (UTF-8)・EPUB など、[MuPDF](https://mupdf.com/) の開けるもの。
+- PDF を受け付けないプリンタが多いので、MuPDF で 1 ページずつ A4 600dpi に描き、PWG ラスタにして送る。帯 (64 行) ごとに描くのでメモリは 20 MB ほどで済み、Pi Zero でも 1 ページ 4 秒ほど。macOS の AirPrint も PDF を 600dpi のラスタ (image/urf) にして送っており、アンチエイリアスを切って描くことで、Mac から刷ったものとほぼ画素の単位で揃えてある。
+- MuPDF (C、AGPL-3.0) は cgo で静的リンクする。**このリポジトリには含めない**ので、印刷を使うなら MuPDF を用意してビルドする。用意しないでビルドした homectl (`make pi`) では `printer print` だけが使えない (状態・ジョブは使える)。
+
+  ```sh
+  # MuPDF のソースを取ってきて、zig で ARMv6 (Pi Zero) 向けにビルドする (Mac で 1〜2 分)
+  curl -LO https://mupdf.com/downloads/archive/mupdf-1.26.10-source.tar.gz && tar xzf mupdf-1.26.10-source.tar.gz
+  make -C mupdf-1.26.10-source -j8 libs OS=Linux build=release HAVE_X11=no HAVE_GLUT=no HAVE_CURL=no \
+    CC="zig cc -target arm-linux-musleabihf -mcpu=arm1176jzf_s" CXX="zig c++ -target arm-linux-musleabihf -mcpu=arm1176jzf_s" AR="zig ar" \
+    XCFLAGS="-DTOFU_CJK_EXT -DTOFU_EMOJI -DTOFU_HISTORIC -DTOFU_SYMBOL -DTOFU_SIL -DFZ_ENABLE_JS=0"
+  make pi-mupdf MUPDF=$PWD/mupdf-1.26.10-source   # → dist/homectl-linux-armv6 (約 30 MB、静的リンク)
+  ```
+
+  リンクしたバイナリを人に配るなら、MuPDF の AGPL に従うこと。作者は dotfiles の pi/ でこれを自動でやっている。
+- 画像と SVG は用紙いっぱいに広げ、PDF は原寸 (A4 より大きければ縮める)。横長のページは 90 度回す。テキストと HTML は A4 に流し込む (日本語のフォントは MuPDF に入っている)。`HOMECTL_PRINT_TO=<ファイル>` を付けると、送らずに PWG ラスタをファイルに書く。
 - 両面 (`--sides long|short`) の裏面の向きは、プリンタの `pwg-raster-document-sheet-back` が `rotated` のもの (Brother など) に合わせてある。
 - プリンタの場所は最初に mDNS で見つけて設定の `printer` に覚える。応答がなくなったら探し直し、UUID が同じものを選ぶ。
 - 確かめたのは Brother HL-L3230CDW だけ。

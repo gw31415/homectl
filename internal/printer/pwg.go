@@ -1,6 +1,6 @@
 package printer
 
-// PWG ラスタ (PWG 5102.4) を書く。mutool が出す PNM (P5/P6) を 1 ページずつ読み、
+// PWG ラスタ (PWG 5102.4) を書く。描いた絵を 1 行ずつ受け取り、
 // 用紙 (A4 600dpi) の真ん中に置いて、行ごとのランレングスで詰めて流す。
 // 1 行ずつ読むのでメモリは 1 行分 (A4 カラーで 15 KB) しか使わない。
 
@@ -99,15 +99,34 @@ func (p *pwgWriter) page(r *bufio.Reader) error {
 	if (magic == "P5") != p.gray {
 		return fmt.Errorf("PNM の色 (%s) が合わない", magic)
 	}
-	W, H, bpp := p.media.WidthPx, p.media.HeightPx, p.bpp()
-	// 大きすぎたら端を切る (mutool には用紙に収まる大きさで描かせているので、ふつうは起きない)
-	cw, ch := min(w, W), min(h, H)
-	offX, offY := (W-cw)/2, (H-ch)/2
-	if _, err := p.w.Write(p.header()); err != nil {
+	row, end, err := p.begin(w, h)
+	if err != nil {
 		return err
 	}
-	src := make([]byte, w*bpp)
+	src := make([]byte, w*p.bpp())
+	for y := 0; y < h; y++ {
+		if _, err := io.ReadFull(r, src); err != nil {
+			return fmt.Errorf("PNM が途中で切れた: %w", err)
+		}
+		if err := row(src); err != nil {
+			return err
+		}
+	}
+	return end()
+}
+
+// begin は w x h の絵を 1 ページ始める。row に上から 1 行ずつ渡し、最後に end を呼ぶ。
+// 絵は用紙の真ん中に置く。用紙より大きければ真ん中を切り出す。
+func (p *pwgWriter) begin(w, h int) (row func([]byte) error, end func() error, err error) {
+	W, H, bpp := p.media.WidthPx, p.media.HeightPx, p.bpp()
+	cw, ch := min(w, W), min(h, H)
+	offX, offY := (W-cw)/2, (H-ch)/2
+	srcX, srcY := (w-cw)/2, (h-ch)/2
+	if _, err := p.w.Write(p.header()); err != nil {
+		return nil, nil, err
+	}
 	line := bytes.Repeat([]byte{0xff}, W*bpp)
+	white := bytes.Repeat([]byte{0xff}, W*bpp)
 	prev := make([]byte, W*bpp)
 	enc := make([]byte, 0, W*bpp*2)
 	repeat := 0
@@ -133,30 +152,29 @@ func (p *pwgWriter) page(r *bufio.Reader) error {
 		repeat, havePrev = 1, true
 		return nil
 	}
-	white := bytes.Repeat([]byte{0xff}, W*bpp)
 	for y := 0; y < offY; y++ {
 		if err := push(white); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
-	for y := 0; y < h; y++ {
-		if _, err := io.ReadFull(r, src); err != nil {
-			return fmt.Errorf("PNM が途中で切れた: %w", err)
+	y := 0
+	row = func(src []byte) error {
+		defer func() { y++ }()
+		if y < srcY || y >= srcY+ch {
+			return nil
 		}
-		if y >= ch {
-			continue
-		}
-		copy(line[offX*bpp:], src[:cw*bpp])
-		if err := push(line); err != nil {
-			return err
-		}
+		copy(line[offX*bpp:], src[srcX*bpp:(srcX+cw)*bpp])
+		return push(line)
 	}
-	for y := offY + ch; y < H; y++ {
-		if err := push(white); err != nil {
-			return err
+	end = func() error {
+		for i := offY + min(ch, max(0, y-srcY)); i < H; i++ {
+			if err := push(white); err != nil {
+				return err
+			}
 		}
+		return flush()
 	}
-	return flush()
+	return row, end, nil
 }
 
 func (p *pwgWriter) Flush() error { return p.w.Flush() }
