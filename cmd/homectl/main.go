@@ -11,6 +11,7 @@
 //	homectl hue discover
 //	homectl homekit                                           # HomeKit ブリッジとして常駐
 //	homectl presence check --mac AA:BB:CC:DD:EE:FF [--timeout 10]  # その機器が LAN にいるか
+//	homectl presence watch --mac AA:BB:CC:DD:EE:FF                  # Wi-Fi につないだ瞬間を知らせる (DHCP を待ち受ける)
 //	homectl presence serve --config /etc/homectl/presence.json     # 在宅判定の API (常駐)
 package main
 
@@ -48,6 +49,8 @@ const usage = `usage: homectl {ac,discover,light,hue,homekit,presence,version} .
   homekit              Apple の「ホーム」に出すブリッジとして常駐する
   presence check --mac MAC [--timeout 秒]
                        その MAC アドレスの機器 (iPhone など) が LAN で応答するか
+  presence watch --mac MAC
+                       その機器が Wi-Fi につなぐたびに 1 行 JSON を出す (DHCP を待ち受ける。UDP 67 を開く権限が要る)
   presence serve [--config FILE]
                        位置情報と Pi での確認から在宅を判定する API (VPS で常駐)
 `
@@ -361,7 +364,7 @@ func presenceCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	act, err := action(o, "presence", "check", "serve")
+	act, err := action(o, "presence", "check", "watch", "serve")
 	if err != nil {
 		return err
 	}
@@ -380,6 +383,9 @@ func presenceCmd(args []string) error {
 	}
 	if o.vals["mac"] == "" {
 		return usageError("the following arguments are required: --mac")
+	}
+	if act == "watch" {
+		return presence.Watch(o.vals["mac"], os.Stdout, 30*time.Second)
 	}
 	timeout, err := o.intIn("timeout", 1, 60)
 	if err != nil {

@@ -121,8 +121,9 @@ iPhone の位置情報と、家の Wi-Fi にいるかどうかを合わせて在
 ```mermaid
 flowchart LR
     I[iPhone<br/>OwnTracks] -->|位置 HTTP<br/>Tailscale| V["VPS<br/>homectl presence serve"]
-    V -->|半径の中にいるときだけ<br/>SSH| P["Pi<br/>homectl presence check"]
-    P -->|mDNS で起こして ARP| I
+    P["Pi<br/>homectl presence watch / check"] -->|Wi-Fi につないだ瞬間<br/>SSH の標準出力| V
+    V -->|保険の確認<br/>SSH| P
+    I -.->|DHCP| P
     V -->|GET /presence<br/>on_change| U[家電を動かすスクリプトなど]
 ```
 
@@ -132,16 +133,19 @@ flowchart LR
 | `near` | 半径の中だが、家の Wi-Fi にはいない (帰る途中、家の前など) |
 | `home` | 家の Wi-Fi にいる |
 
-- 位置は [OwnTracks](https://owntracks.org/) (位置を送るだけのアプリ) が HTTP で VPS に送る。ロック中でも送られる。
-- 半径の中にいるあいだだけ、VPS が Pi に確かめさせる (`near` は 60 秒おき、30 分続いたら 300 秒おき。`home` は 300 秒おき)。外にいるあいだ Pi は何もしない。
-- Pi はその MAC アドレスの機器に UDP 5353 (mDNS) の問い合わせを送って Wi-Fi を起こし、mDNS の返事か ARP の応答で「いる」とする。IP は DHCP で変わるので見ない。近隣テーブルに無ければサブネット (/22 まで) の全員に 1 つずつ送って探す。常駐はしない。
-- ロック中の iPhone はたまに答えないので、`home` から `near` に戻すのは 10 分 (`away_after`) 見えなかったとき。半径の外の位置が届いたら、確かめずにすぐ `away`。
+基本はイベントで動く。
+
+- **帰宅**: iPhone は Wi-Fi につなぐたびに DHCP の要求をブロードキャストで送る (中に MAC がある)。Pi の `homectl presence watch` がこれを待ち受け、VPS がつないだままの SSH の標準出力で受けて、すぐ `home` にする。位置がまだ外でも `home`。
+- **外出**: Wi-Fi から外れたときは何も流れないので、位置で拾う。[OwnTracks](https://owntracks.org/) (位置を送るだけのアプリ) の Region を出た通知 (`transition` の `leave`) が届いたら、すぐ `away`。半径の外の位置が届いたときも `away`。
+- **保険の確認**: DHCP や Region の通知を取り逃したときのため、半径の中か `home` のあいだだけ、VPS が Pi に `homectl presence check` で確かめさせる (`near` は 300 秒おき、30 分続いたら 900 秒おき。`home` は 300 秒おき)。外にいるあいだ Pi には聞かない。
+- `check` はその MAC アドレスの機器に UDP 5353 (mDNS) の問い合わせを送って Wi-Fi を起こし、mDNS の返事か ARP の応答で「いる」とする。IP は DHCP で変わるので見ない。近隣テーブルに無ければサブネット (/22 まで) の全員に 1 つずつ送って探す。
+- ロック中の iPhone はたまに答えないので、`check` だけで `home` から `near` に戻すのは 10 分 (`away_after`) 見えなかったとき。
 - 位置がまだ一度も届いていないあいだは、半径の中として扱う (Wi-Fi だけで判定する)。
 
 ### iPhone
 
 - 設定 > Wi-Fi > 家のネットワークの (i) で「プライベート Wi-Fi アドレス」を **固定** にする (ローテーションだと MAC が変わって見失う)。その下の「Wi-Fi アドレス」が設定に書く `mac`。固定でも本体の MAC は出ず、このネットワーク専用のアドレスになる。
-- OwnTracks: モードを HTTP、URL を `http://<VPS の tailnet 名>:8765/owntracks`、認証に `users` のユーザー名とパスワード。家の場所に半径つきの Region を作っておくと、入ったときにすぐ送る。
+- OwnTracks: モードを HTTP、URL を `http://<VPS の tailnet 名>:8765/owntracks`、認証に `users` のユーザー名とパスワード。家の場所に半径つきの Region を `home` という名前で作る (設定の `region`)。出入りの通知はこの Region のものを使う。
 - Tailscale の VPN を「オンデマンド接続」にしておく。つながっていないあいだの位置は OwnTracks が貯めておき、あとでまとめて送る (古い位置は捨てる)。
 
 ### API
@@ -171,13 +175,14 @@ esac
 
 ### 設定と起動
 
-`check` は Pi で (root でなくてよい。`ip` コマンドを使う):
+Pi で (`check` は root でなくてよい。`ip` コマンドを使う。`watch` は UDP 67 を開くので root か CAP_NET_BIND_SERVICE が要る。`sudo setcap cap_net_bind_service=+ep /usr/local/bin/homectl`):
 
 ```sh
 homectl presence check --mac aa:bb:cc:dd:ee:ff     # {"mac":…,"present":true,"ip":…,"via":"mdns"}
+homectl presence watch --mac aa:bb:cc:dd:ee:ff     # つなぐたびに {"mac":…,"present":true,"ip":…,"via":"dhcp"}。30 秒ごとに空行
 ```
 
-`serve` は常に動いているホスト (VPS など) で。Pi に確かめさせるコマンドは `check` に書く。末尾に `--mac <MAC>` を付けて呼び、上の JSON を読む。Pi へ SSH する wrapper などを指す。
+`serve` は常に動いているホスト (VPS など) で。`check` と `watch` には Pi で上のコマンドを動かすコマンド (Pi への SSH など) を書く。末尾に `--mac <MAC>` を付けて呼ぶ。`watch` は切れたらつなぎ直す。
 
 ```sh
 make vps       # dist/homectl-presence-linux-amd64 (arm64 なら make vps VPS_ARCH=arm64)
@@ -190,16 +195,18 @@ homectl presence serve --config /etc/homectl/presence.json
   "home": {"lat": 35.6812, "lon": 139.7671, "radius_m": 300},
   "mac": "aa:bb:cc:dd:ee:ff",
   "users": {"iphone": "長いランダムな文字列"},
-  "check": ["/usr/local/bin/homectl", "presence", "check"],
+  "check": ["ssh", "agent@wakepi", "homectl", "presence", "check"],
+  "watch": ["ssh", "-o", "ServerAliveInterval=30", "agent@wakepi", "homectl", "presence", "watch"],
+  "region": "home",
   "on_change": ["/etc/homectl/on-presence-change"],
   "state_file": "/var/lib/homectl-presence/state.json",
-  "interval": {"near": 60, "near_slow": 300, "home": 300},
+  "interval": {"near": 300, "near_slow": 900, "home": 300},
   "away_after": 600
 }
 ```
 
 - `listen` は tailnet のアドレスにして、インターネットには出さない。
-- `interval` 以下は省略できる (値は上のとおり)。`check` を省くと `homectl presence check`。
+- `region`・`interval`・`away_after` は省略できる (値は上のとおり)。`check` を省くと `homectl presence check`、`watch` を省くと待ち受けない (保険の確認だけになる)。
 - 設定ファイルには Basic 認証のパスワードが入るので、動かすユーザーだけが読めるようにする。
 
 ## 対応機器

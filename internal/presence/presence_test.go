@@ -157,3 +157,89 @@ func TestHTTP(t *testing.T) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 }
+
+func dhcpPacket(mac string, msgType byte, reqIP net.IP) []byte {
+	b := make([]byte, 240)
+	b[0], b[1], b[2] = 1, 1, 6
+	hw, _ := net.ParseMAC(mac)
+	copy(b[28:], hw)
+	copy(b[236:], []byte{0x63, 0x82, 0x53, 0x63})
+	b = append(b, 53, 1, msgType)
+	if reqIP != nil {
+		b = append(b, 50, 4)
+		b = append(b, reqIP.To4()...)
+	}
+	return append(b, 255)
+}
+
+func TestParseDHCP(t *testing.T) {
+	mac, ip, ok := parseDHCP(dhcpPacket("AA:BB:CC:DD:EE:FF", 3, net.IPv4(192, 168, 0, 5)))
+	if !ok || mac != "aa:bb:cc:dd:ee:ff" || ip != "192.168.0.5" {
+		t.Fatal(mac, ip, ok)
+	}
+	if _, _, ok := parseDHCP(dhcpPacket("aa:bb:cc:dd:ee:ff", 5, nil)); ok { // ACK はサーバーから
+		t.Fatal("ACK を通した")
+	}
+	if _, _, ok := parseDHCP([]byte{1, 2, 3}); ok {
+		t.Fatal("短いものを通した")
+	}
+}
+
+func TestEvents(t *testing.T) {
+	f := &fake{now: time.Unix(1_800_000_000, 0)}
+	s := newTestServer(f)
+	ctx := context.Background()
+
+	s.SetLocation(35.1, 139.0, 50, f.now)
+	// 帰る途中に Wi-Fi で見えた: 位置に関係なくすぐ home
+	f.now = f.now.Add(10 * time.Minute)
+	s.MarkSeen(CheckResult{MAC: "aa:bb:cc:dd:ee:ff", Present: true, IP: "192.168.0.5", Via: "dhcp"})
+	if st := s.Status(); st.State != Home || st.Previous != Away {
+		t.Fatal(st.State, st.Previous)
+	}
+	// 帰る途中の位置が遅れて届いても home のまま
+	s.SetLocation(35.05, 139.0, 50, f.now.Add(-time.Minute))
+	if s.Status().State != Home {
+		t.Fatal("遅れた位置で away にした")
+	}
+	// home のあいだは位置が外でも保険の確認をする (Region を出た通知を取り逃したとき)
+	f.present = true
+	f.now = f.now.Add(5 * time.Minute)
+	s.Step(ctx, false)
+	if f.calls != 1 {
+		t.Fatal(f.calls)
+	}
+	// Region を出た通知ですぐ away
+	f.now = f.now.Add(time.Minute)
+	s.SetRegion(false, 35.0, 139.0, 10, f.now)
+	if s.Status().State != Away {
+		t.Fatal(s.Status().State)
+	}
+	// Region に入った通知で near (位置の数字が外でも)
+	f.now = f.now.Add(time.Hour)
+	s.SetRegion(true, 35.1, 139.0, 10, f.now)
+	if s.Status().State != Near {
+		t.Fatal(s.Status().State)
+	}
+}
+
+func TestOwnTracksTransition(t *testing.T) {
+	f := &fake{now: time.Unix(1_800_000_000, 0)}
+	s := newTestServer(f)
+	s.cfg.Region = "home"
+	h := s.Handler(make(chan chan Status))
+	post := func(body string) {
+		req := httptest.NewRequest("POST", "/owntracks", strings.NewReader(body))
+		req.SetBasicAuth("me", "pw")
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	post(`{"_type":"transition","event":"leave","desc":"home","lat":35.0,"lon":139.0,"acc":10,"tst":1800000000}`)
+	if s.Status().State != Away {
+		t.Fatal(s.Status().State)
+	}
+	// 別の Region の通知は位置として扱う
+	post(`{"_type":"transition","event":"leave","desc":"office","lat":35.0,"lon":139.0,"acc":10,"tst":1800000060}`)
+	if s.Status().State != Near {
+		t.Fatal(s.Status().State)
+	}
+}

@@ -6,10 +6,12 @@ package presence
 //	near  半径の中だが、家の Wi-Fi にはいない (帰ってくる途中、家の前など)
 //	home  家の Wi-Fi にいる
 //
-// Pi に確かめさせるのは半径の中にいるあいだだけ。外にいるときは Pi に何もさせない。
+// 帰宅は Pi が DHCP の要求を待ち受けて (watch) すぐ知らせ、外出は OwnTracks の Region を出た通知ですぐ away にする。
+// 定期の確認 (check) は取り逃しの保険で、半径の中にいるか home のあいだだけ。外にいるときは Pi に聞かない。
 // 家電をどう動かすかはここでは決めない。GET /presence で読むか、on_change のコマンドで受ける。
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/subtle"
@@ -43,7 +45,12 @@ type Config struct {
 	MAC   string            `json:"mac"`
 	Users map[string]string `json:"users"` // Basic 認証 (OwnTracks と API で共通)
 	// Check は Pi で確かめるコマンド。末尾に --mac <MAC> を付けて呼び、CheckResult の JSON を読む。
-	Check    []string `json:"check"`
+	Check []string `json:"check"`
+	// Watch は Pi で DHCP を待ち受けるコマンド。末尾に --mac <MAC> を付けて呼び、1 行ごとの CheckResult を読む。
+	// 空なら待ち受けない (定期の確認だけになる)。
+	Watch []string `json:"watch"`
+	// Region は OwnTracks で家に付けた Region の名前。この Region の enter / leave は位置より優先する。
+	Region   string   `json:"region"`
 	OnChange []string `json:"on_change"` // 状態が変わったら呼ぶ。標準入力に Status の JSON
 	State    string   `json:"state_file"`
 	Interval struct {
@@ -83,8 +90,11 @@ func LoadConfig(path string) (*Config, error) {
 			*p = v
 		}
 	}
-	def(&c.Interval.Near, 60)
-	def(&c.Interval.NearSlow, 300)
+	if c.Region == "" {
+		c.Region = "home"
+	}
+	def(&c.Interval.Near, 300)
+	def(&c.Interval.NearSlow, 900)
 	def(&c.Interval.Home, 300)
 	def(&c.AwayAfter, 600)
 	return c, nil
@@ -153,7 +163,28 @@ func Distance(lat1, lon1, lat2, lon2 float64) float64 {
 // SetLocation は位置を記録する。精度の円が家の円に掛かっていれば中とみなす (Pi に聞く回数が少し増えるだけで害はない)。
 func (s *Server) SetLocation(lat, lon, acc float64, at time.Time) {
 	d := Distance(s.cfg.Home.Lat, s.cfg.Home.Lon, lat, lon)
-	loc := &Location{Lat: lat, Lon: lon, AccuracyM: acc, DistanceM: math.Round(d), Inside: d-acc <= s.cfg.Home.RadiusM, At: at}
+	s.setLocation(&Location{Lat: lat, Lon: lon, AccuracyM: acc, DistanceM: math.Round(d), Inside: d-acc <= s.cfg.Home.RadiusM, At: at})
+}
+
+// SetRegion は家の Region に入った (enter) / 出た (leave) 通知。iOS の Region 監視は出入りしたその場で届くので、位置より信じる。
+func (s *Server) SetRegion(enter bool, lat, lon, acc float64, at time.Time) {
+	d := Distance(s.cfg.Home.Lat, s.cfg.Home.Lon, lat, lon)
+	s.setLocation(&Location{Lat: lat, Lon: lon, AccuracyM: acc, DistanceM: math.Round(d), Inside: enter, At: at})
+}
+
+// MarkSeen は Pi が DHCP で iPhone を見たとき。家の Wi-Fi にいるのだから位置に関係なく home。
+func (s *Server) MarkSeen(r CheckResult) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	s.st.Wifi = Wifi{Present: true, IP: r.IP, CheckedAt: now, LastSeen: now}
+	s.setState(Home)
+	s.nextCheck = now.Add(time.Duration(s.cfg.Interval.Home) * time.Second)
+	s.save()
+}
+
+func (s *Server) setLocation(loc *Location) {
+	at := loc.At
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.st.Location != nil && at.Before(s.st.Location.At) {
@@ -162,9 +193,13 @@ func (s *Server) SetLocation(lat, lon, acc float64, at time.Time) {
 	wasInside := s.inside()
 	s.st.Location = loc
 	switch {
+	case !loc.Inside && s.st.State == Home && !at.After(s.st.Wifi.LastSeen):
+		// Wi-Fi で見たより前の位置 (帰ってくる途中のものが遅れて届いた)
 	case !loc.Inside:
 		s.st.Wifi.Present = false
 		s.setState(Away)
+	case s.st.State == Home:
+		// Wi-Fi で先に home になっている
 	case !wasInside:
 		s.setState(Near)
 		s.nextCheck = time.Time{} // 入ってきたらすぐ確かめる
@@ -177,6 +212,9 @@ func (s *Server) SetLocation(lat, lon, acc float64, at time.Time) {
 }
 
 func (s *Server) inside() bool { return s.st.Location == nil || s.st.Location.Inside }
+
+// watching は定期の確認をするか。半径の中か、Wi-Fi で home になっているあいだ (外出を取り逃したときの保険)。
+func (s *Server) watching() bool { return s.inside() || s.st.State == Home }
 
 // setState は mu を持って呼ぶ。
 func (s *Server) setState(st string) {
@@ -218,7 +256,7 @@ func (s *Server) Status() Status {
 // Step は必要なら Pi に確かめさせ、次に呼ぶまでの時間を返す。
 func (s *Server) Step(ctx context.Context, force bool) time.Duration {
 	s.mu.Lock()
-	if !s.inside() {
+	if !s.watching() {
 		s.mu.Unlock()
 		return time.Hour // 位置が届けば wake で起きる
 	}
@@ -235,7 +273,7 @@ func (s *Server) Step(ctx context.Context, force bool) time.Duration {
 	defer s.mu.Unlock()
 	defer s.save()
 	now := s.now()
-	if !s.inside() { // 確かめているあいだに外に出た
+	if !s.watching() { // 確かめているあいだに外に出た
 		return time.Hour
 	}
 	s.st.Wifi.CheckedAt = now
@@ -284,6 +322,60 @@ func (s *Server) runCheck(ctx context.Context) (CheckResult, error) {
 	return r, nil
 }
 
+// runWatch は Pi の待ち受け (watch) を動かし続ける。切れたらつなぎ直す。
+func (s *Server) runWatch(ctx context.Context) {
+	backoff := 5 * time.Second
+	for ctx.Err() == nil {
+		start := time.Now()
+		err := s.watchOnce(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(start) > 5*time.Minute {
+			backoff = 5 * time.Second
+		}
+		log.Printf("watch が切れた (%v)。%s 後につなぎ直す", err, backoff)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, 5*time.Minute)
+	}
+}
+
+func (s *Server) watchOnce(ctx context.Context) error {
+	args := append(append([]string{}, s.cfg.Watch[1:]...), "--mac", s.cfg.MAC)
+	cmd := exec.CommandContext(ctx, s.cfg.Watch[0], args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	sc := bufio.NewScanner(out)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue // heartbeat
+		}
+		var r CheckResult
+		if err := json.Unmarshal(line, &r); err != nil {
+			log.Printf("watch の行を読めない: %q", line)
+			continue
+		}
+		if r.Present && r.MAC == s.cfg.MAC {
+			log.Printf("watch: %s を DHCP で見た (%s)", r.MAC, r.IP)
+			s.MarkSeen(r)
+		}
+	}
+	err = cmd.Wait()
+	return fmt.Errorf("%v: %s", err, bytes.TrimSpace(stderr.Bytes()))
+}
+
 func (s *Server) runHooks(ctx context.Context) {
 	for {
 		select {
@@ -309,6 +401,9 @@ func (s *Server) runHooks(ctx context.Context) {
 // Run は確認のループと HTTP を動かす。
 func (s *Server) Run(ctx context.Context) error {
 	go s.runHooks(ctx)
+	if len(s.cfg.Watch) > 0 {
+		go s.runWatch(ctx)
+	}
 	force := make(chan chan Status)
 	go func() {
 		for {
@@ -338,11 +433,13 @@ func (s *Server) Run(ctx context.Context) error {
 
 // owntracks は OwnTracks の HTTP モードで届く JSON (location と transition だけ使う)。
 type owntracks struct {
-	Type string  `json:"_type"`
-	Lat  float64 `json:"lat"`
-	Lon  float64 `json:"lon"`
-	Acc  float64 `json:"acc"`
-	Tst  int64   `json:"tst"`
+	Type  string  `json:"_type"`
+	Event string  `json:"event"` // transition: enter / leave
+	Desc  string  `json:"desc"`  // transition: Region の名前
+	Lat   float64 `json:"lat"`
+	Lon   float64 `json:"lon"`
+	Acc   float64 `json:"acc"`
+	Tst   int64   `json:"tst"`
 }
 
 func (s *Server) authed(r *http.Request) bool {
@@ -379,11 +476,14 @@ func (s *Server) Handler(force chan chan Status) http.Handler {
 			http.Error(w, "bad json", http.StatusBadRequest)
 			return
 		}
-		if (m.Type == "location" || m.Type == "transition") && (m.Lat != 0 || m.Lon != 0) {
-			at := s.now()
-			if m.Tst > 0 {
-				at = time.Unix(m.Tst, 0)
-			}
+		at := s.now()
+		if m.Tst > 0 {
+			at = time.Unix(m.Tst, 0)
+		}
+		switch {
+		case m.Type == "transition" && m.Desc == s.cfg.Region && (m.Event == "enter" || m.Event == "leave"):
+			s.SetRegion(m.Event == "enter", m.Lat, m.Lon, m.Acc, at)
+		case (m.Type == "location" || m.Type == "transition") && (m.Lat != 0 || m.Lon != 0):
 			s.SetLocation(m.Lat, m.Lon, m.Acc, at)
 		}
 		writeJSON(w, []any{}) // OwnTracks は配列の返事を待つ
