@@ -477,6 +477,10 @@ func newMacScreen(statePath, requestPath string, poll int) (*accessory.A, *worke
 }
 
 // --- aid / iid ------------------------------------------------------------------
+
+// macScreenAID は「Mac の画面」の aid。種類を変えたら番号も変える (ホームアプリは aid ごとに種類を覚えている)
+const macScreenAID = 100
+
 // HAP-python 版と同じ番号にする (変わるとホームの部屋や名前の割り当てが崩れることがある)。
 // 情報サービスは 1、その特性は Identify, Manufacturer, Model, Name, SerialNumber, FirmwareRevision の順で 2-7、
 // 本体のサービスは 8、その特性は HAP-python で足した順に 9 から。
@@ -612,6 +616,9 @@ func Serve() error {
 	// 番号 (aid) は足した順に振るので、後から足したものは最後に置く
 	if path := os.Getenv("HOMECTL_WAKEPI_STATE"); path != "" {
 		a, w := newMacScreen(path, os.Getenv("HOMECTL_WAKEPI_REQUEST"), poll["mac"])
+		// 在室センサーからスイッチに変えたとき、同じ aid のままではホームアプリが古いセンサーを覚えたままだった。
+		// 別の番号にして、新しいアクセサリとして読み直させる
+		aid = macScreenAID
 		add(a, w, []string{characteristic.TypeOn})
 	}
 	if len(accs) == 0 {
