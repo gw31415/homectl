@@ -372,11 +372,13 @@ func newHueLight(name, addr string, poll int) (*accessory.A, *worker) {
 	return a, w
 }
 
-// --- Mac の画面 (wakepi) → 在室センサー -----------------------------------------
+// --- Mac の画面 (wakepi) → スイッチ ------------------------------------------------
 // wakepi (Mac に USB キーボードとして挿した Pi) の wakepi status が書く mac.json を読んで出す。
-// 「検出あり」= Mac が起きていて画面がついている、「検出なし」= スリープか画面が消えている、
+// 「オン」= Mac が起きていて画面がついている、「オフ」= スリープか画面が消えている、
 // 「応答なし」= Pi の疎通が無いか Mac に挿さっていない (mac.json が古い・読めないときも)。
-// 操作はできない (見るだけ)。HOMECTL_WAKEPI_STATE に mac.json の場所があるときだけ出す。
+// 切り替えると、要求ファイル (HOMECTL_WAKEPI_REQUEST) に「on」「off」を書き、wakepi status がそれを Mac に送る
+// (オフ = wakepi-screenlock darken と同じ消し方、オン = 戻す。スリープ中なら起こす)。
+// HOMECTL_WAKEPI_STATE に mac.json の場所があるときだけ出す。要求ファイルが無ければ切り替えは断る。
 
 // MacState は wakepi の mac.json。
 type MacState struct {
@@ -385,6 +387,9 @@ type MacState struct {
 
 // wakepi status は 30 秒ごとに書き直すので、それより十分古ければ wakepi status が止まっている。
 const macStateStale = 90 * time.Second
+
+// macFollowWait は切り替えたあと、mac.json がそれに追いつくのを待つ長さ (スリープから起こすときも含む)。
+var macFollowWait = 15 * time.Second
 
 // readMacState は mac.json を読む。読めない・古いときは offline。
 func readMacState(path string, now time.Time) MacState {
@@ -400,34 +405,74 @@ func readMacState(path string, now time.Time) MacState {
 	return st
 }
 
-// macScreenOn は「検出あり」にするか。画面の状態が届いていない (awake) ときは、起きているのでついているとみなす。
+// macScreenOn はスイッチをオンにするか。画面の状態が届いていない (awake) ときは、起きているのでついているとみなす。
 func macScreenOn(st MacState) bool { return st.Mac == "screen-on" || st.Mac == "awake" }
 
-func newMacScreen(path string, poll int) (*accessory.A, *worker) {
-	a := accessory.New(info("Mac の画面", "wakepi"), accessory.TypeSensor)
-	s := service.NewOccupancySensor()
+// writeMacRequest は wakepi status への要求「on <時刻>」「off <時刻>」を書く (書き換えは rename)。
+// 時刻 (UnixNano) で新しい要求と分かり、古い要求は wakepi status が捨てる。
+func writeMacRequest(path string, on bool, now time.Time) error {
+	cmd := "off"
+	if on {
+		cmd = "on"
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(fmt.Sprintf("%s %d\n", cmd, now.UnixNano())), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func newMacScreen(statePath, requestPath string, poll int) (*accessory.A, *worker) {
+	a := accessory.New(info("Mac の画面", "wakepi"), accessory.TypeSwitch)
+	s := service.NewSwitch()
 	a.AddS(s.S)
 	w := newWorker("Mac の画面", poll)
 	var last string
-	s.OccupancyDetected.ValueRequestFunc = func(*http.Request) (any, int) {
-		st := readMacState(path, time.Now())
+	s.On.ValueRequestFunc = func(*http.Request) (any, int) {
+		st := readMacState(statePath, time.Now())
 		if st.Mac == "offline" {
 			return nil, hap.JsonStatusServiceCommunicationFailure // ホームでは「応答なし」
 		}
-		return map[bool]int{true: 1, false: 0}[macScreenOn(st)], 0
+		return macScreenOn(st), 0
 	}
+	s.On.OnSetRemoteValue(func(v bool) error {
+		if requestPath == "" {
+			return fmt.Errorf("切り替えの要求ファイル (HOMECTL_WAKEPI_REQUEST) が無い")
+		}
+		if st := readMacState(statePath, time.Now()); st.Mac == "offline" {
+			return fmt.Errorf("Mac につながっていない")
+		}
+		w.set("On", v)
+		return nil
+	})
 	w.refresh = func() error {
-		st := readMacState(path, time.Now())
+		st := readMacState(statePath, time.Now())
 		if st.Mac != last {
 			log.Printf("Mac の画面: %s", st.Mac)
 			last = st.Mac
 		}
 		if st.Mac != "offline" {
-			putInt(s.OccupancyDetected.Int, map[bool]int{true: 1, false: 0}[macScreenOn(st)])
+			putBool(s.On.Bool, macScreenOn(st))
 		}
 		return nil
 	}
-	w.apply = func(map[string]any) error { return nil }
+	w.apply = func(want map[string]any) error {
+		on, ok := want["On"].(bool)
+		if !ok {
+			return nil
+		}
+		if err := writeMacRequest(requestPath, on, time.Now()); err != nil {
+			return err
+		}
+		log.Printf("Mac の画面: %s にする", map[bool]string{true: "オン", false: "オフ"}[on])
+		// mac.json が追いつくまで待つ。追いつかなければ失敗として本当の状態に戻す
+		for deadline := time.Now().Add(macFollowWait); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
+			if st := readMacState(statePath, time.Now()); st.Mac != "offline" && macScreenOn(st) == on {
+				return w.refresh()
+			}
+		}
+		return fmt.Errorf("%s 待っても Mac の画面が %v にならない", macFollowWait, on)
+	}
 	return a, w
 }
 
@@ -566,8 +611,8 @@ func Serve() error {
 	}
 	// 番号 (aid) は足した順に振るので、後から足したものは最後に置く
 	if path := os.Getenv("HOMECTL_WAKEPI_STATE"); path != "" {
-		a, w := newMacScreen(path, poll["mac"])
-		add(a, w, []string{characteristic.TypeOccupancyDetected})
+		a, w := newMacScreen(path, os.Getenv("HOMECTL_WAKEPI_REQUEST"), poll["mac"])
+		add(a, w, []string{characteristic.TypeOn})
 	}
 	if len(accs) == 0 {
 		return fmt.Errorf("出せる家電がない")

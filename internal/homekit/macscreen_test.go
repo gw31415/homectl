@@ -30,3 +30,18 @@ func TestReadMacState(t *testing.T) {
 		t.Errorf("壊れているときは offline: %+v", st)
 	}
 }
+
+func TestWriteMacRequest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mac-screen")
+	now := time.Unix(0, 1234)
+	if err := writeMacRequest(path, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "off 1234\n" {
+		t.Errorf("off: %q", b)
+	}
+	writeMacRequest(path, true, now)
+	if b, _ := os.ReadFile(path); string(b) != "on 1234\n" {
+		t.Errorf("on: %q", b)
+	}
+}
