@@ -1,4 +1,4 @@
-// homekit: エアコン・照明・Hue を Apple の「ホーム」(HomeKit) に出すブリッジとして常駐する。
+// homekit: エアコン・照明・Hue (と wakepi の Mac の画面) を Apple の「ホーム」(HomeKit) に出すブリッジとして常駐する。
 // systemd の homectl-homekit@.service から動かす。
 package main
 

@@ -7,6 +7,7 @@ package homekit
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -371,6 +372,65 @@ func newHueLight(name, addr string, poll int) (*accessory.A, *worker) {
 	return a, w
 }
 
+// --- Mac の画面 (wakepi) → 在室センサー -----------------------------------------
+// wakepi (Mac に USB キーボードとして挿した Pi) の wakepi status が書く mac.json を読んで出す。
+// 「検出あり」= Mac が起きていて画面がついている、「検出なし」= スリープか画面が消えている、
+// 「応答なし」= Pi の疎通が無いか Mac に挿さっていない (mac.json が古い・読めないときも)。
+// 操作はできない (見るだけ)。HOMECTL_WAKEPI_STATE に mac.json の場所があるときだけ出す。
+
+// MacState は wakepi の mac.json。
+type MacState struct {
+	Mac string `json:"mac"` // offline / sleep / screen-off / screen-on / awake
+}
+
+// wakepi status は 30 秒ごとに書き直すので、それより十分古ければ wakepi status が止まっている。
+const macStateStale = 90 * time.Second
+
+// readMacState は mac.json を読む。読めない・古いときは offline。
+func readMacState(path string, now time.Time) MacState {
+	fi, err := os.Stat(path)
+	if err != nil || now.Sub(fi.ModTime()) > macStateStale {
+		return MacState{Mac: "offline"}
+	}
+	b, err := os.ReadFile(path)
+	var st MacState
+	if err != nil || json.Unmarshal(b, &st) != nil || st.Mac == "" {
+		return MacState{Mac: "offline"}
+	}
+	return st
+}
+
+// macScreenOn は「検出あり」にするか。画面の状態が届いていない (awake) ときは、起きているのでついているとみなす。
+func macScreenOn(st MacState) bool { return st.Mac == "screen-on" || st.Mac == "awake" }
+
+func newMacScreen(path string, poll int) (*accessory.A, *worker) {
+	a := accessory.New(info("Mac の画面", "wakepi"), accessory.TypeSensor)
+	s := service.NewOccupancySensor()
+	a.AddS(s.S)
+	w := newWorker("Mac の画面", poll)
+	var last string
+	s.OccupancyDetected.ValueRequestFunc = func(*http.Request) (any, int) {
+		st := readMacState(path, time.Now())
+		if st.Mac == "offline" {
+			return nil, hap.JsonStatusServiceCommunicationFailure // ホームでは「応答なし」
+		}
+		return map[bool]int{true: 1, false: 0}[macScreenOn(st)], 0
+	}
+	w.refresh = func() error {
+		st := readMacState(path, time.Now())
+		if st.Mac != last {
+			log.Printf("Mac の画面: %s", st.Mac)
+			last = st.Mac
+		}
+		if st.Mac != "offline" {
+			putInt(s.OccupancyDetected.Int, map[bool]int{true: 1, false: 0}[macScreenOn(st)])
+		}
+		return nil
+	}
+	w.apply = func(map[string]any) error { return nil }
+	return a, w
+}
+
 // --- aid / iid ------------------------------------------------------------------
 // HAP-python 版と同じ番号にする (変わるとホームの部屋や名前の割り当てが崩れることがある)。
 // 情報サービスは 1、その特性は Identify, Manufacturer, Model, Name, SerialNumber, FirmwareRevision の順で 2-7、
@@ -438,7 +498,7 @@ func Serve() error {
 	}
 	opt := Options{Name: "homectl", Port: 51826}
 	conf.Get("homekit", &opt)
-	poll := map[string]int{"aircon": 60, "light": 60, "hue": 600}
+	poll := map[string]int{"aircon": 60, "light": 60, "hue": 600, "mac": 5}
 	for k, v := range opt.Poll {
 		poll[k] = v
 	}
@@ -503,6 +563,11 @@ func Serve() error {
 	for _, l := range conf.HueLights() {
 		a, w := newHueLight(l.Name, l.Address, poll["hue"])
 		add(a, w, []string{characteristic.TypeOn, characteristic.TypeBrightness})
+	}
+	// 番号 (aid) は足した順に振るので、後から足したものは最後に置く
+	if path := os.Getenv("HOMECTL_WAKEPI_STATE"); path != "" {
+		a, w := newMacScreen(path, poll["mac"])
+		add(a, w, []string{characteristic.TypeOccupancyDetected})
 	}
 	if len(accs) == 0 {
 		return fmt.Errorf("出せる家電がない")
