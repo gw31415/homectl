@@ -6,6 +6,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"time"
 
@@ -66,8 +67,8 @@ func run(args []string) error {
 		return err
 	}
 	st, err := lc.Apply(power, bri, ct)
-	if err != nil {
-		// 照明は最初の接続をときどき切る。少し待って 1 回だけやり直す
+	if err != nil && !errors.Is(err, tuya.ErrNotFound) {
+		// 照明は最初の接続をときどき切る。少し待って 1 回だけやり直す (LAN で見つからなかったときは探し直さない)
 		time.Sleep(time.Second)
 		if st, err = lc.Apply(power, bri, ct); err != nil {
 			return err

@@ -330,6 +330,11 @@ func (d *Device) Set(dps map[string]any) (Reply, error) {
 
 // Discover は Tuya 機器が UDP 6666/6667 に出すブロードキャストを聞く。{ip: 情報}。
 func Discover(timeout time.Duration) (map[string]map[string]any, error) {
+	return discover(timeout, nil)
+}
+
+// discover は Discover の中身。stop が true を返したら timeout を待たずにそこで終える。
+func discover(timeout time.Duration, stop func(ip string, info map[string]any) bool) (map[string]map[string]any, error) {
 	type pkt struct {
 		ip string
 		d  []byte
@@ -388,6 +393,9 @@ func Discover(timeout time.Duration) (map[string]map[string]any, error) {
 				seen[p.ip] = map[string]any{"gwId": info["gwId"], "version": info["version"], "productKey": info["productKey"]}
 			} else {
 				seen[p.ip] = info
+			}
+			if stop != nil && stop(p.ip, seen[p.ip]) {
+				return seen, nil
 			}
 		}
 	}

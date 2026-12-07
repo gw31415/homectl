@@ -82,7 +82,7 @@ mainlight off
     rm light.json
     ```
   - または [tinytuya](https://github.com/jasonacox/tinytuya) の `python -m tinytuya wizard` (Tuya IoT Platform の開発者アカウントが要る)。
-- 設定 (`~/.config/homectl/homectl.json`、権限 600)。`mainlight configure` が書く。IP を省くと最初の操作のときに LAN で探して覚える:
+- 設定 (`~/.config/homectl/homectl.json`、権限 600)。`mainlight configure` が書く。IP を省くと最初の操作のときに LAN で探して覚える。覚えた IP につながらない (DHCP で変わったなど) ときも、同じ id の照明を探し直して IP を覚え直す:
 
 ```json
 {

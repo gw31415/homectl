@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"time"
 
 	"github.com/gw31415/homectl/internal/config"
@@ -42,6 +43,15 @@ func (c *LightConf) rng(name string) [2]int {
 	return lightRange[name]
 }
 
+// ErrNotFound は、設定の id の照明が LAN で見つからないとき。
+var ErrNotFound = errors.New("照明が LAN 上に見つからない (電源と Wi-Fi を確認)")
+
+// findTimeout は照明を探すときに待つ長さ。照明はおよそ 5 秒おきにブロードキャストを出す。
+const findTimeout = 12 * time.Second
+
+// discoverFn は照明を探す関数。テストで差し替える。
+var discoverFn = discover
+
 // Load は設定の照明を読む。IP が無ければ LAN で探して覚える。
 func Load() (*LightConf, error) {
 	conf, err := config.Load()
@@ -53,35 +63,75 @@ func Load() (*LightConf, error) {
 		return nil, errors.New("照明の設定がない (mainlight configure で id と local_key を入れる)")
 	}
 	if c.IP == "" {
-		found, err := Discover(12 * time.Second)
-		if err != nil {
+		if err := c.locate(); err != nil {
 			return nil, err
 		}
-		for ip, info := range found {
-			if info["gwId"] == c.ID {
-				c.IP = ip
-				if c.Version == "" {
-					if v, ok := info["version"].(string); ok && v != "" {
-						c.Version = v
-					} else {
-						c.Version = "3.3"
-					}
-				}
-				break
-			}
-		}
-		if c.IP == "" {
-			return nil, errors.New("照明が LAN 上に見つからない (電源と Wi-Fi を確認)")
-		}
-		// 元の JSON の知らないキーを残すため、生の値に ip / version を足す
-		var raw map[string]any
-		conf.Get("light", &raw)
-		raw["ip"] = c.IP
-		raw["version"] = c.Version
-		conf.Set("light", raw)
-		conf.Save()
 	}
 	return &c, nil
+}
+
+// locate は設定の id の照明を LAN で探し、見つけた IP (と版が無ければ版) を c と設定ファイルに覚える。
+// DHCP で IP が変わったときもこれで追いかける。
+func (c *LightConf) locate() error {
+	found, err := discoverFn(findTimeout, func(_ string, info map[string]any) bool { return info["gwId"] == c.ID })
+	if err != nil {
+		return err
+	}
+	ip := ""
+	for cand, info := range found {
+		if info["gwId"] == c.ID {
+			ip = cand
+			if c.Version == "" {
+				if v, ok := info["version"].(string); ok && v != "" {
+					c.Version = v
+				} else {
+					c.Version = "3.3"
+				}
+			}
+			break
+		}
+	}
+	if ip == "" {
+		return ErrNotFound
+	}
+	c.IP = ip
+	conf, err := config.Load()
+	if err != nil {
+		return nil // 覚えられなくても、今回は見つけた IP で続ける
+	}
+	// 元の JSON の知らないキーを残すため、生の値に ip / version を足す
+	var raw map[string]any
+	if !conf.Get("light", &raw) || raw == nil {
+		return nil
+	}
+	raw["ip"] = c.IP
+	raw["version"] = c.Version
+	conf.Set("light", raw)
+	conf.Save() // 書けなくても続ける (次回また探す)
+	return nil
+}
+
+// unreachable は、覚えた IP に TCP でつなげなかった (拒否・経路なし・時間切れ) か。
+// IP が変わったかもしれないので探し直す合図にする。
+func unreachable(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
+
+// dial は覚えた IP の照明につなぐ。つなげなければ LAN で同じ id の照明を探し直し、IP を覚え直して 1 回だけやり直す。
+func (c *LightConf) dial() (*Device, error) {
+	dev, err := Dial(c.IP, c.ID, c.Key, c.Version, 5*time.Second)
+	if err == nil || !unreachable(err) {
+		return dev, err
+	}
+	old := c.IP
+	if lerr := c.locate(); lerr != nil {
+		if errors.Is(lerr, ErrNotFound) {
+			return nil, fmt.Errorf("照明 %s につながらず (%v)、LAN でも見つからない (電源と Wi-Fi を確認): %w", old, err, ErrNotFound)
+		}
+		return nil, fmt.Errorf("照明 %s につながらず (%v)、探し直せない (%v)", old, err, lerr)
+	}
+	return Dial(c.IP, c.ID, c.Key, c.Version, 5*time.Second)
 }
 
 // Configure は標準入力の JSON {"id", "key", "version"?, "ip"?, "dps"?, "range"?, "name"?} を設定ファイルに書く。鍵は表示しない。
@@ -140,7 +190,7 @@ func (c *LightConf) status(dps map[string]any) *LightStatus {
 
 // Apply は照明を設定して状態を返す。nil のものは変えない。HomeKit ブリッジからも呼ぶ。
 func (c *LightConf) Apply(power *bool, brightness, colorTemp *int) (*LightStatus, error) {
-	dev, err := Dial(c.IP, c.ID, c.Key, c.Version, 5*time.Second)
+	dev, err := c.dial()
 	if err != nil {
 		return nil, err
 	}
