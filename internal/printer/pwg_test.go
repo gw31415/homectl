@@ -111,3 +111,70 @@ func TestPWGRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestPWGRunBoundaries(t *testing.T) {
+	// 上下の余白に白い行が続き、どちらも 256 行の境目をまたぐ。
+	const w, h = 259, 515
+	for _, bpp := range []int{1, 3} {
+		var out bytes.Buffer
+		p, err := newPWG(&out, Media{"test", 72, 72, w, h}, bpp == 1, false, false, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 左右を 1 画素ずつ切り落とす。入力側は同じバッファを使い回す。
+		row, end, err := p.begin(w+2, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := bytes.Repeat([]byte{255}, (w+2)*bpp)
+		src[0], src[len(src)-1] = 1, 2
+		if err := row(src); err != nil {
+			t.Fatal(err)
+		}
+		want := bytes.Repeat([]byte{255}, w*h*bpp)
+		for i, x := range []int{19, 20, 127, 128, 130, 254, 258} {
+			c := i % bpp
+			src[(x+1)*bpp+c] = byte(i)
+			want[((h/2)*w+x)*bpp+c] = byte(i)
+		}
+		if err := row(src); err != nil {
+			t.Fatal(err)
+		}
+		clear(src)
+		// 途切れた 3 行目も end が白で埋める。
+		if err := end(); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		pages, _, _, _, _ := decodePWG(t, out.Bytes())
+		if len(pages) != 1 || !bytes.Equal(pages[0], want) {
+			t.Fatalf("bpp=%d: unexpected raster", bpp)
+		}
+	}
+}
+
+func BenchmarkEncodeLine(b *testing.B) {
+	for _, bpp := range []int{1, 3} {
+		for _, kind := range []string{"photo", "text"} {
+			b.Run(fmt.Sprintf("%s/%d", kind, bpp), func(b *testing.B) {
+				rng := rand.New(rand.NewSource(1))
+				line := bytes.Repeat([]byte{255}, A4.WidthPx*bpp)
+				if kind == "photo" {
+					rng.Read(line)
+				} else {
+					for x := 256; x+16 < A4.WidthPx-256; x += 8 + rng.Intn(64) {
+						clear(line[x*bpp : (x+3+rng.Intn(12))*bpp])
+					}
+				}
+				dst := make([]byte, 0, A4.WidthPx*(bpp+1))
+				b.ReportAllocs()
+				b.SetBytes(int64(len(line)))
+				for b.Loop() {
+					dst = encodeLine(dst[:0], line, bpp)
+				}
+			})
+		}
+	}
+}

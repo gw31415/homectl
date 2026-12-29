@@ -2,7 +2,7 @@ package printer
 
 // PWG ラスタ (PWG 5102.4) を書く。描いた絵を 1 行ずつ受け取り、
 // 用紙 (A4 600dpi) の真ん中に置いて、行ごとのランレングスで詰めて流す。
-// 1 行ずつ読むのでメモリは 1 行分 (A4 カラーで 15 KB) しか使わない。
+// 画像全体を持たず、幅に応じた数行分のバッファで処理する。
 
 import (
 	"bufio"
@@ -125,10 +125,15 @@ func (p *pwgWriter) begin(w, h int) (row func([]byte) error, end func() error, e
 	if _, err := p.w.Write(p.header()); err != nil {
 		return nil, nil, err
 	}
-	line := bytes.Repeat([]byte{0xff}, W*bpp)
-	white := bytes.Repeat([]byte{0xff}, W*bpp)
+	// 幅いっぱいの絵は、余白用の行を経由せず push する。
+	var line []byte
+	if cw < W {
+		line = bytes.Repeat([]byte{0xff}, W*bpp)
+	}
+	var white []byte
 	prev := make([]byte, W*bpp)
-	enc := make([]byte, 0, W*bpp*2)
+	// 画素ごとに制御バイトが 1 つ付いても収まる。
+	enc := make([]byte, 0, W*(bpp+1))
 	repeat := 0
 	havePrev := false
 	flush := func() error {
@@ -152,10 +157,26 @@ func (p *pwgWriter) begin(w, h int) (row func([]byte) error, end func() error, e
 		repeat, havePrev = 1, true
 		return nil
 	}
-	for y := 0; y < offY; y++ {
-		if err := push(white); err != nil {
-			return nil, nil, err
+	pad := func(n int) error {
+		if n <= 0 {
+			return nil
 		}
+		if white == nil {
+			white = bytes.Repeat([]byte{0xff}, W*bpp)
+		}
+		for n > 0 {
+			if err := push(white); err != nil {
+				return err
+			}
+			// 先頭が直前の白行とまとまった分を含め、最大 256 行まで。
+			extra := min(n-1, 256-repeat)
+			repeat += extra
+			n -= extra + 1
+		}
+		return nil
+	}
+	if err := pad(offY); err != nil {
+		return nil, nil, err
 	}
 	y := 0
 	row = func(src []byte) error {
@@ -163,14 +184,17 @@ func (p *pwgWriter) begin(w, h int) (row func([]byte) error, end func() error, e
 		if y < srcY || y >= srcY+ch {
 			return nil
 		}
-		copy(line[offX*bpp:], src[srcX*bpp:(srcX+cw)*bpp])
+		pixels := src[srcX*bpp : (srcX+cw)*bpp]
+		if cw == W {
+			return push(pixels)
+		}
+		copy(line[offX*bpp:], pixels)
 		return push(line)
 	}
 	end = func() error {
-		for i := offY + min(ch, max(0, y-srcY)); i < H; i++ {
-			if err := push(white); err != nil {
-				return err
-			}
+		written := offY + min(ch, max(0, y-srcY))
+		if err := pad(H - written); err != nil {
+			return err
 		}
 		return flush()
 	}
@@ -183,21 +207,35 @@ func (p *pwgWriter) Flush() error { return p.w.Flush() }
 func encodeLine(dst, line []byte, bpp int) []byte {
 	n := len(line) / bpp
 	eq := func(i, j int) bool {
-		return bytes.Equal(line[i*bpp:(i+1)*bpp], line[j*bpp:(j+1)*bpp])
+		// 画素はグレー 1 バイトか RGB 3 バイト。可変長の比較を毎画素呼ばない。
+		if bpp == 1 {
+			return line[i] == line[j]
+		}
+		i *= 3
+		j *= 3
+		return line[i] == line[j] && line[i+1] == line[j+1] && line[i+2] == line[j+2]
 	}
 	for i := 0; i < n; {
+		limit := min(i+128, n)
 		j := i + 1
-		for j < n && j-i < 128 && eq(i, j) {
+		if j < n && eq(i, j) {
+			// 1 画素ずらしても等しい区間はすべて同色。余白やベタ塗りをまとめて数える。
 			j++
-		}
-		if j-i > 1 {
+			for j < limit && eq(i, j) {
+				j++
+				if j-i == 4 {
+					const block = 16
+					for j+block <= limit && bytes.Equal(line[(j-1)*bpp:(j+block-1)*bpp], line[j*bpp:(j+block)*bpp]) {
+						j += block
+					}
+				}
+			}
 			dst = append(dst, byte(j-i-1))
 			dst = append(dst, line[i*bpp:(i+1)*bpp]...)
 			i = j
 			continue
 		}
-		j = i + 1
-		for j < n && j-i < 128 && !(j+1 < n && eq(j, j+1)) {
+		for j < limit && !(j+1 < n && eq(j, j+1)) {
 			j++
 		}
 		if j-i == 1 {
